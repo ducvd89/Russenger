@@ -47,8 +47,10 @@ builds for the host architecture and signs the app for local use.
 
 Facebook sign-in uses WKWebView and stores the session in Keychain. Conversation
 data is stored under `~/Library/Application Support/Russenger`. Voice and video
-call buttons open the conversation in the default browser, where you can start
-the call with your Facebook browser session.
+calls open in a dedicated WebKit window with your Russenger session. The call
+window reports a Chrome User-Agent for Messenger compatibility and reuses
+Messenger's device data for the signed-in account. macOS may ask for microphone
+or camera access.
 
 ## Signing in
 

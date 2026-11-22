@@ -1,4 +1,5 @@
 //! macOS notifications and Finder/browser integration.
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
@@ -62,9 +63,22 @@ pub fn reveal(path: &str) {
     run(command);
 }
 
-/// Use Facebook's own WebRTC client in the default browser.
-pub fn call(thread_url: &str, _video: bool, _cookies: &str) -> bool {
-    open_web(thread_url)
+/// Start Facebook's WebRTC client in the bundled WebKit call window.
+pub fn call(thread_url: &str, video: bool, cookies: &str) -> bool {
+    let Some(contents) = std::env::current_exe().ok()
+        .and_then(|exe| exe.parent()?.parent().map(PathBuf::from)) else { return false };
+    let helper = contents.join("Helpers/Russenger Call.app/Contents/MacOS/russenger-call");
+    let Ok(mut child) = Command::new(helper)
+        .args([thread_url, if video { "video" } else { "audio" }])
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
+    let sent = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(cookies.as_bytes()).is_ok());
+    std::thread::spawn(move || {
+        let status = child.wait();
+        if sent && status.is_ok_and(|status| !status.success()) {
+            toast("Russenger", "Không mở được cửa sổ gọi. Hãy kiểm tra phiên đăng nhập.", "call");
+        }
+    });
+    sent
 }
 
 pub fn play(target: &str) {

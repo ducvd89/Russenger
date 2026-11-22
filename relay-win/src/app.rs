@@ -1537,7 +1537,12 @@ impl App {
                 let url = format!("https://www.facebook.com/messages/t/{id}");
                 let ok = self.cookies.as_deref().map(|c| notify::call(&url, video, c)).unwrap_or(false);
                 if !ok {
-                    self.store.last_error = Some("Không mở được cửa sổ gọi (chưa đăng nhập hoặc không mở được trình duyệt).".into());
+                    let message = if cfg!(target_os = "macos") {
+                        "Không mở được cửa sổ gọi. Hãy kiểm tra phiên đăng nhập và bản cài Russenger."
+                    } else {
+                        "Không mở được cửa sổ gọi (chưa đăng nhập hoặc không mở được trình duyệt)."
+                    };
+                    self.store.last_error = Some(message.into());
                 }
             }
             Action::ViewImage { thread, id } => {
