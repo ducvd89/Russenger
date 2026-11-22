@@ -33,7 +33,7 @@ fn main() {
 
     let event_loop = EventLoop::new();
     let window = WindowBuilder::new()
-        .with_title("Russenger - Trình phát")
+        .with_title(if std::env::var("RUSSENGER_LANGUAGE").as_deref() == Ok("en") { "Russenger - Media player" } else { "Russenger - Trình phát" })
         .with_inner_size(LogicalSize::new(960.0, 600.0))
         .with_window_icon(icon())
         .build(&event_loop)

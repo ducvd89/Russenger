@@ -1,3 +1,4 @@
+use crate::i18n::{self, tr, Language};
 use crate::backend::Backend;
 use crate::db::Db;
 use crate::icons::{self, Icon};
@@ -184,6 +185,8 @@ pub struct App {
     outgoing: Option<OutgoingFiles>,
     #[cfg(windows)]
     paste_down: bool,
+    #[cfg(target_os = "macos")]
+    paste_monitor: Option<crate::paste::PasteMonitor>,
     tray: Option<tray_icon::TrayIcon>,
     #[cfg(windows)]
     hwnd: Option<isize>,
@@ -238,7 +241,7 @@ fn list_time(ts: f64) -> String {
     if days <= 0 {
         t.format("%H:%M").to_string()
     } else if days < 7 {
-        ["CN", "T2", "T3", "T4", "T5", "T6", "T7"][t.weekday().num_days_from_sunday() as usize].to_string()
+        i18n::text(["CN", "T2", "T3", "T4", "T5", "T6", "T7"], ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"])[t.weekday().num_days_from_sunday() as usize].to_string()
     } else {
         t.format("%d/%m").to_string()
     }
@@ -248,8 +251,8 @@ fn day_label(ts: f64) -> String {
     let Some(t) = local(ts) else { return String::new() };
     let days = (chrono::Local::now().date_naive() - t.date_naive()).num_days();
     match days {
-        0 => "Hôm nay".into(),
-        1 => "Hôm qua".into(),
+        0 => tr!("Hôm nay", "Today").into(),
+        1 => tr!("Hôm qua", "Yesterday").into(),
         _ => t.format("%d/%m/%Y").to_string(),
     }
 }
@@ -272,12 +275,12 @@ fn summarize_notifications(batch: &[(String, String, String)]) -> (String, Strin
         return (last_name.to_string(), last_text.to_string(), last_th.to_string());
     }
     if threads.len() == 1 {
-        return (last_name.to_string(), format!("{} tin nhắn mới · {}", batch.len(), last_text), last_th.to_string());
+        return (last_name.to_string(), tr!("{} tin nhắn mới · {}", "{} new messages · {}"; batch.len(), last_text), last_th.to_string());
     }
     let names: Vec<&str> = threads.iter().take(3).map(|(_, n)| *n).collect();
     let more = threads.len().saturating_sub(3);
-    let from = if more > 0 { format!("{} và {} cuộc trò chuyện khác", names.join(", "), more) } else { names.join(", ") };
-    ("Russenger".to_string(), format!("{} tin nhắn mới từ {} cuộc trò chuyện: {}", batch.len(), threads.len(), from), "summary".to_string())
+    let from = if more > 0 { tr!("{} và {} cuộc trò chuyện khác", "{} and {} other conversations"; names.join(", "), more) } else { names.join(", ") };
+    ("Russenger".to_string(), tr!("{} tin nhắn mới từ {} cuộc trò chuyện: {}", "{} new messages from {} conversations: {}"; batch.len(), threads.len(), from), "summary".to_string())
 }
 
 /// The part of a message around the first match of `q`, for a search result line.
@@ -323,7 +326,7 @@ fn chat_preview_text(snippet: &str) -> &str {
     let line = snippet.lines().next().unwrap_or("");
     let content = line.rsplit_once(": ").map_or(line, |(_, content)| content);
     match content {
-        "📷 Photo" | "📷 Ảnh" => "Ảnh",
+        "📷 Photo" | "📷 Ảnh" => tr!("Ảnh", "Photo"),
         "🎬 Video" => "Video",
         _ => line,
     }
@@ -332,7 +335,18 @@ fn chat_preview_text(snippet: &str) -> &str {
 fn paint_chat_preview(ui: &egui::Ui, origin: egui::Pos2, snippet: &str, max_width: f32, color: Color32) {
     use crate::emoji::Seg;
 
-    let text = chat_preview_text(snippet);
+    let preview = chat_preview_text(snippet);
+    let translated;
+    let text = if i18n::current() == Language::English {
+        if let Some(body) = preview.strip_prefix("Bạn: ") {
+            translated = format!("You: {body}");
+            &translated
+        } else {
+            preview
+        }
+    } else {
+        preview
+    };
     let font = theme::body(ui, 13.5);
     let painter = ui.painter();
     let measure = |text: &str| painter.layout_no_wrap(text.to_owned(), font.clone(), color).size().x;
@@ -682,6 +696,8 @@ fn row_metas(msgs: &[Message]) -> Vec<RowMeta> {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let db = Db::open().ok();
+        let language = db.as_ref().and_then(|db| db.get_setting("language"));
+        i18n::set(Language::from_code(language.as_deref().unwrap_or("vi")));
         let dark = db.as_ref().and_then(|d| d.get_setting("theme")).map(|t| t != "light").unwrap_or(true);
         theme::apply(&cc.egui_ctx, dark);
         let text_scale = db
@@ -770,6 +786,8 @@ impl App {
             outgoing: None,
             #[cfg(windows)]
             paste_down: false,
+            #[cfg(target_os = "macos")]
+            paste_monitor: crate::paste::PasteMonitor::install(cc.egui_ctx.clone()),
             tray: None,
             #[cfg(windows)]
             hwnd: None,
@@ -855,7 +873,7 @@ impl App {
                 b.login(&cookies);
                 self.backend = Some(b);
             }
-            Err(e) => self.store.last_error = Some(format!("Không chạy được relay-helper: {e}")),
+            Err(e) => self.store.last_error = Some(tr!("Không chạy được relay-helper: {e}", "Could not start the relay helper: {e}";)),
         }
     }
 
@@ -887,24 +905,25 @@ impl App {
     fn spawn_login_window(&mut self) {
         let exe = crate::paths::sibling_executable("russenger-login");
         let Some(exe) = exe.filter(|p| p.exists()) else {
-            self.login_status = "Không tìm thấy russenger-login cạnh ứng dụng.".into();
+            self.login_status = tr!("Không tìm thấy russenger-login cạnh ứng dụng.", "The Russenger login helper could not be found.").into();
             return;
         };
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let out = Command::new(exe).stdin(Stdio::null()).stderr(Stdio::null()).output();
+            let out = Command::new(exe).env(i18n::ENV, i18n::current().code())
+                .stdin(Stdio::null()).stderr(Stdio::null()).output();
             let text = out.ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
             let _ = tx.send(text);
             ctx.request_repaint();
         });
         self.login_rx = Some(rx);
-        self.login_status = "Đang chờ bạn đăng nhập trong cửa sổ Facebook…".into();
+        self.login_status = tr!("Đang chờ bạn đăng nhập trong cửa sổ Facebook…", "Waiting for you to sign in to Facebook…").into();
     }
 
     fn finish_login(&mut self, cookies: String) {
         if !(cookies.contains("c_user=") && cookies.contains("xs=")) {
-            self.login_status = "Cookie không hợp lệ: cần có c_user và xs (định dạng: tên=giá trị; tên=giá trị).".into();
+            self.login_status = tr!("Cookie không hợp lệ: cần có c_user và xs (định dạng: tên=giá trị; tên=giá trị).", "Invalid cookies. Include c_user and xs as name=value; name=value.").into();
             return;
         }
         // a different account must not inherit the previous one's chats and encryption keys
@@ -945,6 +964,9 @@ impl App {
         }
         cache::clear();
         self.store = Store::with_db(Db::open().ok());
+        if let Some(db) = &self.store.db {
+            db.set_setting("language", i18n::current().code());
+        }
         self.resolved_avatars.clear();
         self.avatar_attempts.clear();
         self.selected = None;
@@ -961,7 +983,7 @@ impl App {
         self.backend = None;
         self.selected = None;
         self.screen = Screen::Login;
-        self.login_status = "Đã đăng xuất. Đăng nhập lại cùng tài khoản thì tin nhắn đã lưu vẫn còn; đổi tài khoản sẽ xóa dữ liệu cũ.".into();
+        self.login_status = tr!("Đã đăng xuất. Đăng nhập lại cùng tài khoản thì tin nhắn đã lưu vẫn còn; đổi tài khoản sẽ xóa dữ liệu cũ.", "Signed out. Sign in with the same account to keep saved messages. Switching accounts clears the old data.").into();
     }
 
     fn pump_events(&mut self) {
@@ -991,7 +1013,7 @@ impl App {
                     if matches {
                         if let Some((thread, reply)) = self.pending_quote.take() {
                             if !self.jump_to_quote(&thread, &reply) {
-                                self.store.last_error = Some("Tin nhắn gốc chưa có trong lịch sử đã tải.".into());
+                                self.store.last_error = Some(tr!("Tin nhắn gốc chưa có trong lịch sử đã tải.", "The original message is outside the available history.").into());
                             }
                         }
                     }
@@ -1050,7 +1072,7 @@ impl App {
             self.cookies = None;
             self.backend = None;
             self.screen = Screen::Login;
-            self.login_status = "Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại.".into();
+            self.login_status = tr!("Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại.", "Your session expired. Please sign in again.").into();
             self.store.need_login = false;
             self.store.exited = false;
         } else if self.store.exited && self.reconnect_at.is_none() && self.cookies.is_some() {
@@ -1078,7 +1100,7 @@ impl App {
             if let Ok(text) = rx.try_recv() {
                 self.login_rx = None;
                 if text.is_empty() {
-                    self.login_status = "Cửa sổ đăng nhập đã đóng mà chưa đăng nhập.".into();
+                    self.login_status = tr!("Cửa sổ đăng nhập đã đóng mà chưa đăng nhập.", "The sign-in window closed before you signed in.").into();
                 } else {
                     self.finish_login(text);
                 }
@@ -1412,7 +1434,7 @@ impl App {
                     let tx = self.pick_tx.clone();
                     let ctx = self.ctx.clone();
                     std::thread::spawn(move || {
-                        if let Some(paths) = rfd::FileDialog::new().set_title("Chọn tệp để gửi").pick_files() {
+                        if let Some(paths) = rfd::FileDialog::new().set_title(tr!("Chọn tệp để gửi", "Choose files to send")).pick_files() {
                             let _ = tx.send((th, paths));
                             ctx.request_repaint();
                         }
@@ -1501,7 +1523,7 @@ impl App {
                         self.send_cmd(json!({"cmd": "fetchQuote", "thread": thread, "id": id, "ts": message.reply_ts as i64}));
                         self.pending_quote = Some((thread, message));
                     } else {
-                        self.store.last_error = Some("Tin nhắn gốc chưa có trong lịch sử đã tải.".into());
+                        self.store.last_error = Some(tr!("Tin nhắn gốc chưa có trong lịch sử đã tải.", "The original message is outside the available history.").into());
                     }
                 }
             }
@@ -1519,9 +1541,9 @@ impl App {
             Action::OpenUrl(t) => notify::open_url(&t),
             Action::SaveFile(src) => {
                 // never run a received file: offer to save it instead
-                let name = std::path::Path::new(&src).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "tệp".into());
+                let name = std::path::Path::new(&src).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| tr!("tệp", "file").into());
                 std::thread::spawn(move || {
-                    if let Some(dest) = rfd::FileDialog::new().set_title("Lưu tệp").set_file_name(&name).save_file() {
+                    if let Some(dest) = rfd::FileDialog::new().set_title(tr!("Lưu tệp", "Save file")).set_file_name(&name).save_file() {
                         let _ = cache::save_to(&src, &dest);
                     }
                 });
@@ -1538,9 +1560,9 @@ impl App {
                 let ok = self.cookies.as_deref().map(|c| notify::call(&url, video, c)).unwrap_or(false);
                 if !ok {
                     let message = if cfg!(target_os = "macos") {
-                        "Không mở được cửa sổ gọi. Hãy kiểm tra phiên đăng nhập và bản cài Russenger."
+                        tr!("Không mở được cửa sổ gọi. Hãy kiểm tra phiên đăng nhập và bản cài Russenger.", "Could not open the call window. Check your sign-in session and Russenger installation.")
                     } else {
-                        "Không mở được cửa sổ gọi (chưa đăng nhập hoặc không mở được trình duyệt)."
+                        tr!("Không mở được cửa sổ gọi (chưa đăng nhập hoặc không mở được trình duyệt).", "Could not open the call window. Check your sign-in session and browser.")
                     };
                     self.store.last_error = Some(message.into());
                 }
@@ -1618,12 +1640,12 @@ impl App {
                 let (width, height) = image.dimensions();
                 let data = arboard::ImageData { width: width as usize, height: height as usize, bytes: image.into_raw().into() };
                 if arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_image(data)).is_ok() {
-                    "Đã sao chép ảnh"
+                    tr!("Đã sao chép ảnh", "Copied image")
                 } else {
-                    "Không thể ghi ảnh vào clipboard"
+                    tr!("Không thể ghi ảnh vào clipboard", "Could not copy the image to the clipboard")
                 }
             }
-            Ok(Err(_)) | Err(TryRecvError::Disconnected) => "Không tải được ảnh để sao chép",
+            Ok(Err(_)) | Err(TryRecvError::Disconnected) => tr!("Không tải được ảnh để sao chép", "Could not load the image to copy"),
             Err(TryRecvError::Empty) => return,
         };
         self.image_copy_rx = None;
@@ -1632,7 +1654,7 @@ impl App {
 
     fn draw_image_copy_status(&self, ctx: &egui::Context) {
         let label = if self.image_copy_rx.is_some() {
-            "Đang sao chép ảnh…"
+            tr!("Đang sao chép ảnh…", "Copying image…")
         } else if let Some((feedback, until)) = self.image_copy_feedback {
             let now = Instant::now();
             if now >= until {
@@ -1675,9 +1697,9 @@ impl App {
         let dialog = theme::dialog(ctx, "send_files", p).show(ctx, |ui| {
             ui.set_width(420.0_f32.min(ctx.screen_rect().width() - 64.0));
             ui.spacing_mut().item_spacing.y = 10.0;
-            ui.label(RichText::new("Gửi tệp đính kèm").font(theme::semibold(ui, 20.0)));
+            ui.label(RichText::new(tr!("Gửi tệp đính kèm", "Send attachments")).font(theme::semibold(ui, 20.0)));
             if let Some(name) = &recipient {
-                ui.label(RichText::new(format!("Gửi đến {name}")).color(p.secondary));
+                ui.label(RichText::new(tr!("Gửi đến {name}", "Sending to {name}";)).color(p.secondary));
             }
             ui.separator();
             egui::ScrollArea::vertical().auto_shrink([false, true])
@@ -1702,10 +1724,15 @@ impl App {
                 });
             ui.separator();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let send = egui::Button::new(RichText::new(format!("Gửi {count} tệp")).strong().color(Color32::WHITE))
+                let send_label = if count == 1 {
+                    tr!("Gửi 1 tệp", "Send 1 file").to_owned()
+                } else {
+                    tr!("Gửi {count} tệp", "Send {count} files";)
+                };
+                let send = egui::Button::new(RichText::new(send_label).strong().color(Color32::WHITE))
                     .fill(p.bubble_out).corner_radius(8).min_size(Vec2::new(118.0, 42.0));
                 let send = ui.add_enabled(recipient.is_some(), send).clicked();
-                cancel = ui.add_sized([88.0, 42.0], egui::Button::new("Hủy").corner_radius(8)).clicked();
+                cancel = ui.add_sized([88.0, 42.0], egui::Button::new(tr!("Hủy", "Cancel")).corner_radius(8)).clicked();
                 send
             }).inner
         });
@@ -1731,6 +1758,32 @@ impl App {
         }
     }
 
+    fn language_picker(&mut self, ui: &mut egui::Ui) {
+        let previous = i18n::current();
+        let mut language = previous;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr!("Ngôn ngữ", "Language"));
+            egui::ComboBox::from_id_salt("language").width(132.0)
+                .selected_text(language.name())
+                .show_ui(ui, |ui| {
+                    for option in [Language::Vietnamese, Language::English] {
+                        ui.selectable_value(&mut language, option, option.name());
+                    }
+                });
+        });
+        if language != previous {
+            i18n::set(language);
+            self.row_heights.clear();
+            if let Some(db) = &self.store.db {
+                db.set_setting("language", language.code());
+            }
+            if let Some(tray) = &self.tray {
+                crate::tray::update_language(tray);
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn draw_settings(&mut self, ctx: &egui::Context) {
         let p = theme::palette(self.dark);
         if self.cache_checked.elapsed() > Duration::from_secs(2) {
@@ -1744,14 +1797,15 @@ impl App {
             ui.set_width(440.0_f32.min(ctx.screen_rect().width() - 64.0));
             ui.spacing_mut().interact_size.y = 38.0;
             ui.spacing_mut().item_spacing.y = 8.0;
-            ui.label(RichText::new("Cài đặt").font(theme::semibold(ui, 20.0)));
+            ui.label(RichText::new(tr!("Cài đặt", "Settings")).font(theme::semibold(ui, 20.0)));
             ui.separator();
             egui::ScrollArea::vertical().auto_shrink([false, true])
                 .max_height((ctx.screen_rect().height() - 175.0).max(100.0))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Giao diện").font(theme::semibold(ui, 15.0)));
+                    ui.label(RichText::new(tr!("Giao diện", "Appearance")).font(theme::semibold(ui, 15.0)));
+                    self.language_picker(ui);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Cỡ chữ");
+                        ui.label(tr!("Cỡ chữ", "Text size"));
                         egui::ComboBox::from_id_salt("text_scale").width(100.0)
                             .selected_text(format!("{}%", self.text_scale))
                             .show_ui(ui, |ui| {
@@ -1759,15 +1813,15 @@ impl App {
                                     ui.selectable_value(&mut self.text_scale, scale, format!("{scale}%"));
                                 }
                             });
-                        if ui.add_enabled(self.text_scale != 100, egui::Button::new("Mặc định")).clicked() {
+                        if ui.add_enabled(self.text_scale != 100, egui::Button::new(tr!("Mặc định", "Default"))).clicked() {
                             self.text_scale = 100;
                         }
                     });
                     ui.separator();
-                    ui.label(RichText::new("Bộ nhớ đệm").font(theme::semibold(ui, 15.0)));
-                    ui.label(RichText::new(format!("Ảnh và video đang dùng {}", fmt_bytes(self.cache_used))).color(p.secondary));
+                    ui.label(RichText::new(tr!("Bộ nhớ đệm", "Cache")).font(theme::semibold(ui, 15.0)));
+                    ui.label(RichText::new(tr!("Ảnh và video đang dùng {}", "Photos and videos use {}"; fmt_bytes(self.cache_used))).color(p.secondary));
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Giới hạn");
+                        ui.label(tr!("Giới hạn", "Limit"));
                         egui::ComboBox::from_id_salt("cache_limit").width(100.0)
                             .selected_text(fmt_bytes(self.cache_mb << 20))
                             .show_ui(ui, |ui| {
@@ -1775,21 +1829,21 @@ impl App {
                                     ui.selectable_value(&mut self.cache_mb, mb, fmt_bytes(mb << 20));
                                 }
                             });
-                        if ui.button("Xóa bộ nhớ đệm").clicked() {
+                        if ui.button(tr!("Xóa bộ nhớ đệm", "Clear cache")).clicked() {
                             cache::clear();
                             self.cache_used = cache::usage();
                         }
                     });
-                    ui.label(RichText::new("Ảnh và video trong chat mã hóa có thể không tải lại được sau khi xóa bộ nhớ đệm.").color(p.secondary));
+                    ui.label(RichText::new(tr!("Ảnh và video trong chat mã hóa có thể không tải lại được sau khi xóa bộ nhớ đệm.", "Cached photos and videos in encrypted chats may be unavailable after clearing the cache.")).color(p.secondary));
                     ui.separator();
-                    ui.label(RichText::new("Khởi động và chạy nền").font(theme::semibold(ui, 15.0)));
-                    if ui.checkbox(&mut self.autostart, if cfg!(windows) { "Khởi động cùng Windows" } else { "Mở khi đăng nhập macOS" }).changed() {
+                    ui.label(RichText::new(tr!("Khởi động và chạy nền", "Startup and background")).font(theme::semibold(ui, 15.0)));
+                    if ui.checkbox(&mut self.autostart, if cfg!(windows) { tr!("Khởi động cùng Windows", "Start with Windows") } else { tr!("Mở khi đăng nhập macOS", "Open at macOS login") }).changed() {
                         notify::set_autostart(self.autostart);
                     }
                     let background_label = if cfg!(target_os = "macos") {
-                        "Đóng cửa sổ và giữ app chạy trên thanh menu"
+                        tr!("Đóng cửa sổ và giữ app chạy trên thanh menu", "Keep Russenger in the menu bar after closing the window")
                     } else {
-                        "Tiếp tục chạy nền khi đóng cửa sổ"
+                        tr!("Tiếp tục chạy nền khi đóng cửa sổ", "Keep running after closing the window")
                     };
                     if ui.checkbox(&mut self.tray_on, background_label).changed() {
                         if let Some(db) = &self.store.db {
@@ -1799,7 +1853,7 @@ impl App {
                 });
             ui.separator();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(egui::Button::new(RichText::new("Xong").strong().color(Color32::WHITE))
+                ui.add(egui::Button::new(RichText::new(tr!("Xong", "Done")).strong().color(Color32::WHITE))
                     .fill(p.bubble_out).corner_radius(8).min_size(Vec2::new(96.0, 42.0))).clicked()
             }).inner
         });
@@ -1838,10 +1892,10 @@ impl App {
                         ui.add(egui::Image::from_bytes("bytes://russenger-icon.png", logo).fit_to_exact_size(Vec2::splat(84.0)));
                         ui.add_space(10.0);
                         ui.label(RichText::new("Russenger").font(theme::semibold(ui, 26.0)).color(p.text));
-                        ui.label(RichText::new(if cfg!(windows) { "Messenger gốc, chạy native trên Windows" } else { "Messenger cho macOS" }).color(p.secondary).font(theme::body(ui, 13.0)));
+                        ui.label(RichText::new(if cfg!(windows) { tr!("Messenger gốc, chạy native trên Windows", "Messenger for Windows") } else { tr!("Messenger cho macOS", "Messenger for macOS") }).color(p.secondary).font(theme::body(ui, 13.0)));
                         ui.add_space(18.0);
                         let waiting = self.login_rx.is_some();
-                        let btn = egui::Button::new(RichText::new("Đăng nhập bằng Facebook").font(theme::semibold(ui, 15.0)).color(Color32::WHITE))
+                        let btn = egui::Button::new(RichText::new(tr!("Đăng nhập bằng Facebook", "Sign in with Facebook")).font(theme::semibold(ui, 15.0)).color(Color32::WHITE))
                             .fill(p.accent)
                             .corner_radius(CornerRadius::same(10))
                             .min_size(Vec2::new(340.0, 42.0));
@@ -1853,15 +1907,16 @@ impl App {
                             ui.label(RichText::new(&self.login_status).color(p.secondary).font(theme::body(ui, 12.5)));
                         }
                         ui.add_space(8.0);
-                        egui::CollapsingHeader::new(RichText::new("Nâng cao: dán cookie").color(p.secondary).font(theme::body(ui, 12.5))).show(ui, |ui| {
+                        egui::CollapsingHeader::new(RichText::new(tr!("Nâng cao: dán cookie", "Advanced: paste cookies")).color(p.secondary).font(theme::body(ui, 12.5))).show(ui, |ui| {
                             ui.add(egui::TextEdit::multiline(&mut self.paste).desired_rows(3).desired_width(330.0).password(true).hint_text("datr=…; c_user=…; xs=…"));
-                            if ui.add_enabled(!self.paste.trim().is_empty(), egui::Button::new("Dùng cookie này")).clicked() {
+                            if ui.add_enabled(!self.paste.trim().is_empty(), egui::Button::new(tr!("Dùng cookie này", "Use these cookies"))).clicked() {
                                 let c = self.paste.trim().to_string();
                                 self.finish_login(c);
                             }
                         });
                         ui.add_space(12.0);
-                        ui.label(RichText::new("Client không chính thức (giao thức dịch ngược). Tài khoản có thể bị Meta giới hạn.").font(theme::body(ui, 11.0)).color(p.secondary));
+                        ui.label(RichText::new(tr!("Client không chính thức (giao thức dịch ngược). Tài khoản có thể bị Meta giới hạn.", "Unofficial Messenger client. Meta may restrict your account.")).font(theme::body(ui, 11.0)).color(p.secondary));
+                        self.language_picker(ui);
                     });
                 });
             });
@@ -1873,21 +1928,21 @@ impl App {
             return format!("⚠ {e}");
         }
         if self.store.ready {
-            "● Đã kết nối".into()
+            tr!("● Đã kết nối", "● Connected").into()
         } else if self.backend.is_some() {
-            "○ Đang kết nối…".into()
+            tr!("○ Đang kết nối…", "○ Connecting…").into()
         } else {
-            "○ Chưa kết nối".into()
+            tr!("○ Chưa kết nối", "○ Disconnected").into()
         }
     }
 
     fn tab_title(&self) -> String {
         match &self.tab {
-            Tab::Chats => "Chat".into(),
+            Tab::Chats => tr!("Chat", "Chats").into(),
             Tab::Marketplace => "Marketplace".into(),
-            Tab::Requests => "Tin nhắn chờ".into(),
-            Tab::Archive => "Lưu trữ".into(),
-            Tab::Community(id) => self.store.communities.get(id).map(|c| c.name.clone()).unwrap_or_else(|| "Cộng đồng".into()),
+            Tab::Requests => tr!("Tin nhắn chờ", "Message requests").into(),
+            Tab::Archive => tr!("Lưu trữ", "Archived").into(),
+            Tab::Community(id) => self.store.communities.get(id).map(|c| c.name.clone()).unwrap_or_else(|| tr!("Cộng đồng", "Community").into()),
         }
     }
 
@@ -1917,10 +1972,10 @@ impl App {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let core = [
-                    (Tab::Chats, Icon::Chat, "Chat"),
-                    (Tab::Marketplace, Icon::Bag, "Chợ"),
-                    (Tab::Requests, Icon::Mail, "Chờ"),
-                    (Tab::Archive, Icon::Archive, "Lưu trữ"),
+                    (Tab::Chats, Icon::Chat, tr!("Chat", "Chats")),
+                    (Tab::Marketplace, Icon::Bag, tr!("Chợ", "Marketplace")),
+                    (Tab::Requests, Icon::Mail, tr!("Chờ", "Requests")),
+                    (Tab::Archive, Icon::Archive, tr!("Lưu trữ", "Archived")),
                 ];
                 for (tab, icon, label) in core {
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::click());
@@ -1929,7 +1984,12 @@ impl App {
                     let col = if selected { p.accent } else { p.secondary };
                     let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 23.0), Vec2::splat(22.0));
                     icons::paint(ui.painter(), icon, icon_rect, col);
-                    ui.painter().text(egui::pos2(rect.center().x, rect.top() + 45.0), Align2::CENTER_CENTER, label, if selected { theme::semibold(ui, 11.0) } else { theme::body(ui, 11.0) }, col);
+                    let font = if selected { theme::semibold(ui, 11.0) } else { theme::body(ui, 11.0) };
+                    let short = fit_text(ui, label, &font, rect.width() - 8.0);
+                    ui.painter().text(egui::pos2(rect.center().x, rect.top() + 45.0), Align2::CENTER_CENTER, &short, font, col);
+                    if short != label {
+                        resp.clone().on_hover_text(label);
+                    }
                     rail_badge(ui, rect, unread.get(&tab).copied().unwrap_or(0), p);
                     if resp.clicked() {
                         picked = Some(tab);
@@ -1991,16 +2051,16 @@ impl App {
                     ui.add_space(10.0);
                     ui.menu_button(RichText::new("☰").size(18.0).color(p.secondary), |ui| {
                         ui.spacing_mut().interact_size.y = 34.0;
-                        let label = if self.dark { "☀ Giao diện sáng" } else { "🌙 Giao diện tối" };
+                        let label = if self.dark { tr!("☀ Giao diện sáng", "☀ Light appearance") } else { tr!("🌙 Giao diện tối", "🌙 Dark appearance") };
                         if ui.button(label).clicked() {
                             actions.push(Action::ToggleTheme);
                             ui.close_menu();
                         }
-                        if ui.button("Cài đặt").clicked() {
+                        if ui.button(tr!("Cài đặt", "Settings")).clicked() {
                             actions.push(Action::Settings);
                             ui.close_menu();
                         }
-                        if ui.button("Đăng xuất").clicked() {
+                        if ui.button(tr!("Đăng xuất", "Sign out")).clicked() {
                             actions.push(Action::Logout);
                             ui.close_menu();
                         }
@@ -2011,7 +2071,7 @@ impl App {
                             let (rect, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
                             icons::paint(ui.painter(), Icon::Search, rect, p.secondary);
                             ui.add(egui::TextEdit::singleline(&mut self.search).frame(false)
-                                .hint_text(RichText::new("Tìm kiếm").color(p.secondary)).desired_width((pill_w - 21.0).max(40.0)));
+                                .hint_text(RichText::new(tr!("Tìm kiếm", "Search")).color(p.secondary)).desired_width((pill_w - 21.0).max(40.0)));
                         });
                     });
                 });
@@ -2046,13 +2106,13 @@ impl App {
                             ui.painter().galley(egui::pos2(rect.center().x - g.size().x * 0.5, rect.center().y - g.size().y * 0.5), g, fg);
                             resp.clicked()
                         };
-                        if draw_chip(ui, "Tất cả", !self.unread_only) {
+                        if draw_chip(ui, tr!("Tất cả", "All"), !self.unread_only) {
                             self.unread_only = false;
                         }
                         let unread_lbl = if chats_unread_n > 0 {
-                            format!("Chưa đọc · {chats_unread_n}")
+                            tr!("Chưa đọc · {chats_unread_n}", "Unread · {chats_unread_n}";)
                         } else {
-                            "Chưa đọc".into()
+                            tr!("Chưa đọc", "Unread").into()
                         };
                         if draw_chip(ui, &unread_lbl, self.unread_only) {
                             self.unread_only = !self.unread_only;
@@ -2109,7 +2169,7 @@ impl App {
                     ui.painter().text(
                         egui::pos2(rect.center().x, rect.top() + 48.0),
                         Align2::CENTER_CENTER,
-                        "Không có cuộc trò chuyện chưa đọc",
+                        tr!("Không có cuộc trò chuyện chưa đọc", "No unread conversations"),
                         theme::body(ui, 13.0),
                         p.secondary,
                     );
@@ -2155,12 +2215,12 @@ impl App {
                             actions.push(Action::Select(t.id.clone()));
                         }
                         resp.context_menu(|ui| {
-                            let label = if t.muted { "Bật thông báo" } else { "Tắt thông báo" };
+                            let label = if t.muted { tr!("Bật thông báo", "Unmute notifications") } else { tr!("Tắt thông báo", "Mute notifications") };
                             if ui.button(label).clicked() {
                                 actions.push(Action::Mute { thread: t.id.clone(), muted: !t.muted });
                                 ui.close_menu();
                             }
-                            if ui.button(RichText::new("Xóa cuộc trò chuyện").color(p.danger)).clicked() {
+                            if ui.button(RichText::new(tr!("Xóa cuộc trò chuyện", "Delete conversation")).color(p.danger)).clicked() {
                                 actions.push(Action::DeleteThread(t.id.clone()));
                                 ui.close_menu();
                             }
@@ -2171,7 +2231,7 @@ impl App {
                 if !self.search_hits.is_empty() {
                     ui.horizontal(|ui| {
                         ui.add_space(12.0);
-                        ui.label(RichText::new("Tin nhắn").font(theme::semibold(ui, 13.5)).color(p.secondary));
+                        ui.label(RichText::new(tr!("Tin nhắn", "Messages")).font(theme::semibold(ui, 13.5)).color(p.secondary));
                     });
                     egui::ScrollArea::vertical().id_salt("search_hits").auto_shrink([false, false]).max_height((hits_h - 26.0).max(40.0)).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
@@ -2198,10 +2258,10 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add_space(10.0);
                     ui.label(RichText::new(self.status_text()).font(theme::body(ui, 11.5)).color(p.secondary));
-                    if self.store.ready && self.search.trim().is_empty() && ui.small_button("⟳ Chat cũ hơn").on_hover_text("Tải thêm các cuộc trò chuyện cũ hơn").clicked() {
+                    if self.store.ready && self.search.trim().is_empty() && ui.small_button(tr!("⟳ Chat cũ hơn", "⟳ Older chats")).on_hover_text(tr!("Tải thêm các cuộc trò chuyện cũ hơn", "Load earlier conversations")).clicked() {
                         actions.push(Action::MoreThreads);
                     }
-                    if !self.store.ready && self.backend.is_some() && self.store.exited && ui.small_button("Thử lại").clicked() {
+                    if !self.store.ready && self.backend.is_some() && self.store.exited && ui.small_button(tr!("Thử lại", "Retry")).clicked() {
                         actions.push(Action::Retry);
                     }
                 });
@@ -2239,21 +2299,21 @@ impl App {
 
     fn draw_pin_card(&mut self, ui: &mut egui::Ui, p: &'static Palette, actions: &mut Vec<Action>) {
         egui::Frame::new().fill(p.sidebar).corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(12)).show(ui, |ui| {
-            ui.label(RichText::new("Khôi phục lịch sử chat mã hóa").font(theme::semibold(ui, 14.5)).color(p.text));
-            ui.label(RichText::new("Nhập mã PIN 6 số của Messenger (Lưu trữ an toàn). PIN chỉ gửi đi để khôi phục, không được lưu lại.").font(theme::body(ui, 12.0)).color(p.secondary));
+            ui.label(RichText::new(tr!("Khôi phục lịch sử chat mã hóa", "Restore encrypted chat history")).font(theme::semibold(ui, 14.5)).color(p.text));
+            ui.label(RichText::new(tr!("Nhập mã PIN 6 số của Messenger (Lưu trữ an toàn). PIN chỉ gửi đi để khôi phục, không được lưu lại.", "Enter your six-digit Messenger secure storage PIN to restore your history. Russenger does not save your PIN.")).font(theme::body(ui, 12.0)).color(p.secondary));
             if let Some(e) = &self.store.history_error {
                 let mut t = e.clone();
                 if let Some(n) = self.store.history_attempts {
-                    t.push_str(&format!(" · còn {n} lần thử"));
+                    t.push_str(&tr!(" · còn {n} lần thử", " · {n} attempts remaining";));
                 }
                 ui.label(RichText::new(t).font(theme::body(ui, 12.0)).color(p.danger));
             }
             ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.pin).password(true).desired_width(110.0).hint_text("6 chữ số"));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.pin).password(true).desired_width(110.0).hint_text(tr!("6 chữ số", "6 digits")));
                 self.pin.retain(|c| c.is_ascii_digit());
                 self.pin.truncate(6);
                 let ok = self.pin.len() == 6 && !self.store.history_busy;
-                let submit = ui.add_enabled(ok, egui::Button::new("Khôi phục").fill(p.accent)).clicked() || (ok && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                let submit = ui.add_enabled(ok, egui::Button::new(tr!("Khôi phục", "Restore")).fill(p.accent)).clicked() || (ok && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                 if submit {
                     actions.push(Action::RestoreHistory);
                 }
@@ -2288,7 +2348,7 @@ impl App {
             let Some(th_id) = self.selected.clone() else {
                 ui.centered_and_justified(|ui| {
                     egui::Frame::new().fill(p.chip).corner_radius(CornerRadius::same(14)).inner_margin(Margin::symmetric(14, 6)).show(ui, |ui| {
-                        ui.label(RichText::new("Chọn một cuộc trò chuyện để bắt đầu").font(theme::body(ui, 14.0)).color(Color32::WHITE));
+                        ui.label(RichText::new(tr!("Chọn một cuộc trò chuyện để bắt đầu", "Select a conversation")).font(theme::body(ui, 14.0)).color(Color32::WHITE));
                     });
                 });
                 return;
@@ -2310,44 +2370,44 @@ impl App {
                             ui.add_space(8.0);
                             ui.label(RichText::new(&name).font(theme::semibold(ui, 15.0)).color(p.text));
                             if self.store.typing.get(&th_id).copied().unwrap_or(false) {
-                                ui.label(RichText::new("đang nhập…").font(theme::body(ui, 12.5)).color(p.accent));
+                                ui.label(RichText::new(tr!("đang nhập…", "typing…")).font(theme::body(ui, 12.5)).color(p.accent));
                             } else if self.store.presence.get(&key).copied().unwrap_or(false) {
-                                ui.label(RichText::new("đang hoạt động").font(theme::body(ui, 12.5)).color(p.accent));
+                                ui.label(RichText::new(tr!("đang hoạt động", "active now")).font(theme::body(ui, 12.5)).color(p.accent));
                             } else if is_e2ee {
                                 ui.horizontal(|ui| {
                                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
                                     icons::paint(ui.painter(), Icon::Lock, rect, p.secondary);
-                                    ui.label(RichText::new("mã hóa đầu cuối").font(theme::body(ui, 12.5)).color(p.secondary));
+                                    ui.label(RichText::new(tr!("mã hóa đầu cuối", "end-to-end encrypted")).font(theme::body(ui, 12.5)).color(p.secondary));
                                 });
                             } else if thread.is_group() {
-                                ui.label(RichText::new("nhóm").font(theme::body(ui, 12.5)).color(p.secondary));
+                                ui.label(RichText::new(tr!("nhóm", "group")).font(theme::body(ui, 12.5)).color(p.secondary));
                             }
                         });
                         // calls run in Facebook's web client (see russenger-call)
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let can = self.cookies.is_some();
-                            let video = icons::button(ui, Icon::Video, can, 19.0, p.secondary, "Gọi video");
+                            let video = icons::button(ui, Icon::Video, can, 19.0, p.secondary, tr!("Gọi video", "Video call"));
                             if video.clicked() {
                                 actions.push(Action::Call { thread: th_id.clone(), video: true });
                             }
-                            let audio = icons::button(ui, Icon::Phone, can, 18.0, p.secondary, "Gọi thoại");
+                            let audio = icons::button(ui, Icon::Phone, can, 18.0, p.secondary, tr!("Gọi thoại", "Voice call"));
                             if audio.clicked() {
                                 actions.push(Action::Call { thread: th_id.clone(), video: false });
                             }
                             if !is_e2ee {
                                 let state = self.open_history_sync.get(&th_id).map(String::as_str);
                                 let label = match state {
-                                    Some("running") => "Đang đồng bộ…",
-                                    Some("done" | "exhausted") => "Đã đồng bộ 7 ngày",
-                                    Some("partial") => "Tải tiếp lịch sử",
-                                    Some("error") => "Đồng bộ lỗi · Thử lại",
-                                    Some("unavailable") => "Chưa tải được lịch sử · Thử lại",
-                                    _ if self.open_history_cursor(&th_id).is_some() => "Tải tiếp lịch sử",
-                                    _ => "Đồng bộ 7 ngày",
+                                    Some("running") => tr!("Đang đồng bộ…", "Syncing…"),
+                                    Some("done" | "exhausted") => tr!("Đã đồng bộ 7 ngày", "Last 7 days synced"),
+                                    Some("partial") => tr!("Tải tiếp lịch sử", "Continue syncing history"),
+                                    Some("error") => tr!("Đồng bộ lỗi · Thử lại", "Sync failed · Retry"),
+                                    Some("unavailable") => tr!("Chưa tải được lịch sử · Thử lại", "History unavailable · Retry"),
+                                    _ if self.open_history_cursor(&th_id).is_some() => tr!("Tải tiếp lịch sử", "Continue syncing history"),
+                                    _ => tr!("Đồng bộ 7 ngày", "Sync last 7 days"),
                                 };
                                 let button = egui::Button::new(RichText::new(label).font(theme::body(ui, 12.0)).color(p.secondary)).frame(false);
                                 if ui.add_enabled(self.store.ready && state != Some("running") && !self.older_loading.contains(&th_id), button)
-                                    .on_hover_text("Tải lại tin nhắn trong 7 ngày gần nhất").clicked()
+                                    .on_hover_text(tr!("Tải lại tin nhắn trong 7 ngày gần nhất", "Reload messages from the last 7 days")).clicked()
                                 {
                                     actions.push(Action::SyncOpenHistory(th_id.clone()));
                                 }
@@ -2365,27 +2425,23 @@ impl App {
                     if let Some((_, text, sender)) = &self.reply {
                         let t: String = text.chars().take(90).collect();
                         let who = self.store.sender_name(sender);
-                        self.compose_bar(ui, p, &format!("Trả lời {who}"), &t, &mut actions);
+                        self.compose_bar(ui, p, &tr!("Trả lời {who}", "Reply to {who}";), &t, &mut actions);
                     } else if self.editing.is_some() {
-                        self.compose_bar(ui, p, "Sửa tin nhắn", &self.input.clone().chars().take(90).collect::<String>(), &mut actions);
+                        self.compose_bar(ui, p, tr!("Sửa tin nhắn", "Edit message"), &self.input.clone().chars().take(90).collect::<String>(), &mut actions);
                     }
                     let height_id = ui.id().with("composer_row_height");
                     let row_height = ui.data(|data| data.get_temp::<f32>(height_id)).unwrap_or(38.0);
                     let row_size = Vec2::new(ui.available_width(), row_height);
                     ui.allocate_ui_with_layout(row_size, Layout::left_to_right(Align::Center), |ui| {
-                        let attach = if ui.available_width() >= 360.0 {
-                            let button = egui::Button::new("Đính kèm").corner_radius(8).min_size(Vec2::new(82.0, 38.0));
-                            ui.add(button).on_hover_text("Chọn ảnh hoặc tệp để gửi")
-                        } else {
-                            icons::button(ui, Icon::Attachment, true, 28.0, p.secondary, "Đính kèm ảnh hoặc tệp")
-                        };
+                        let attach = icons::composer_button(ui, Icon::Attachment, false, p, tr!("Đính kèm ảnh hoặc tệp", "Attach a photo or file"));
                         if attach.clicked() {
                             actions.push(Action::Attach);
                         }
                         // emoji picker (colour pictures; clicking one appends it to the message)
-                        let eb = ui.add(egui::Button::image(egui::Image::new(crate::emoji::uri("🙂")).fit_to_exact_size(Vec2::splat(22.0))).frame(false)).on_hover_text("Emoji");
+                        let eb = icons::composer_button(ui, Icon::Emoji, self.emoji_open, p, tr!("Chọn emoji", "Choose emoji"));
                         if eb.clicked() {
                             self.emoji_open = !self.emoji_open;
+                            self.sticker_open = false;
                         }
                         if self.emoji_open {
                             let area = egui::Area::new(egui::Id::new("emoji_picker"))
@@ -2419,7 +2475,7 @@ impl App {
                             }
                         }
                         // stickers seen in chats can be sent again (regular chats only)
-                        let sb = ui.add(egui::Button::new(RichText::new("Sticker").font(theme::body(ui, 12.5)).color(p.secondary)).frame(false)).on_hover_text("Sticker gần đây");
+                        let sb = icons::composer_button(ui, Icon::Sticker, self.sticker_open, p, tr!("Sticker gần đây", "Recent stickers"));
                         if sb.clicked() {
                             self.sticker_open = !self.sticker_open;
                             self.emoji_open = false;
@@ -2437,9 +2493,9 @@ impl App {
                                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                                         ui.set_width(360.0);
                                         if is_e2ee {
-                                            ui.label(RichText::new("Chưa gửi được sticker trong chat mã hóa đầu cuối.").font(theme::body(ui, 12.5)).color(p.secondary));
+                                            ui.label(RichText::new(tr!("Chưa gửi được sticker trong chat mã hóa đầu cuối.", "Stickers cannot be sent in end-to-end encrypted chats yet.")).font(theme::body(ui, 12.5)).color(p.secondary));
                                         } else if self.store.stickers.is_empty() {
-                                            ui.label(RichText::new("Chưa có sticker nào. Sticker bạn nhận được trong các cuộc trò chuyện sẽ hiện ở đây để gửi lại.").font(theme::body(ui, 12.5)).color(p.secondary));
+                                            ui.label(RichText::new(tr!("Chưa có sticker nào. Sticker bạn nhận được trong các cuộc trò chuyện sẽ hiện ở đây để gửi lại.", "Stickers you receive in chats will appear here.")).font(theme::body(ui, 12.5)).color(p.secondary));
                                         } else {
                                             egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                                                 ui.horizontal_wrapped(|ui| {
@@ -2504,8 +2560,8 @@ impl App {
                             {
                                 candidates.push(MentionCandidate {
                                     id: th_id.trim_start_matches("e:").to_string(),
-                                    name: "mọi người".into(),
-                                    subtitle: "Nhắc tất cả thành viên trong nhóm".into(),
+                                    name: tr!("mọi người", "everyone").into(),
+                                    subtitle: tr!("Nhắc tất cả thành viên trong nhóm", "Mention everyone in this group").into(),
                                     is_everyone: true,
                                 });
                             }
@@ -2575,7 +2631,7 @@ impl App {
                                     .frame(false)
                                     .desired_rows(1)
                                     .desired_width(f32::INFINITY)
-                                    .hint_text(RichText::new("Nhập tin nhắn…").color(p.secondary))
+                                    .hint_text(RichText::new(tr!("Nhập tin nhắn…", "Type a message…")).color(p.secondary))
                                     .show(ui);
                                 let r = &te_out.response;
                                 if self.focus_input {
@@ -2710,15 +2766,15 @@ impl App {
                                                     }
                                                 };
 
-                                                draw_item(ui, "Cắt", "Ctrl+X", has_sel, EditMenuOp::Cut, false);
-                                                draw_item(ui, "Sao chép", "Ctrl+C", has_sel, EditMenuOp::Copy, false);
-                                                draw_item(ui, "Dán", "Ctrl+V", can_paste, EditMenuOp::Paste, false);
+                                                draw_item(ui, tr!("Cắt", "Cut"), if cfg!(target_os = "macos") { "⌘X" } else { "Ctrl+X" }, has_sel, EditMenuOp::Cut, false);
+                                                draw_item(ui, tr!("Sao chép", "Copy"), if cfg!(target_os = "macos") { "⌘C" } else { "Ctrl+C" }, has_sel, EditMenuOp::Copy, false);
+                                                draw_item(ui, tr!("Dán", "Paste"), if cfg!(target_os = "macos") { "⌘V" } else { "Ctrl+V" }, can_paste, EditMenuOp::Paste, false);
                                                 ui.add_space(3.0);
                                                 let sep = ui.allocate_space(Vec2::new(menu_w, 1.0)).1;
                                                 ui.painter().rect_filled(sep.shrink2(Vec2::new(8.0, 0.0)), CornerRadius::ZERO, p.separator);
                                                 ui.add_space(3.0);
-                                                draw_item(ui, "Chọn tất cả", "Ctrl+A", has_any, EditMenuOp::SelectAll, false);
-                                                draw_item(ui, "Xóa tất cả", "", has_any, EditMenuOp::Clear, true);
+                                                draw_item(ui, tr!("Chọn tất cả", "Select all"), if cfg!(target_os = "macos") { "⌘A" } else { "Ctrl+A" }, has_any, EditMenuOp::SelectAll, false);
+                                                draw_item(ui, tr!("Xóa tất cả", "Clear all"), "", has_any, EditMenuOp::Clear, true);
                                             });
                                     });
 
@@ -2956,7 +3012,7 @@ impl App {
                 ui.vertical_centered(|ui| {
                     let busy = self.store.history_busy || older_busy;
                     let done = older_done;
-                    let label = if busy { "Đang tải…" } else if done { "Đã hết tin nhắn cũ" } else { "⟳ Tải tin nhắn cũ hơn" };
+                    let label = if busy { tr!("Đang tải…", "Loading…") } else if done { tr!("Đã hết tin nhắn cũ", "No earlier messages") } else { tr!("⟳ Tải tin nhắn cũ hơn", "⟳ Load earlier messages") };
                     let b = egui::Button::new(RichText::new(label).font(theme::body(ui, 12.0)).color(Color32::WHITE)).fill(p.chip).corner_radius(CornerRadius::same(12));
                     if ui.add_enabled(!busy && !done, b).clicked() {
                         actions.push(Action::LoadEarlier);
@@ -3002,7 +3058,7 @@ impl App {
                         if is_seen {
                             ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
                                 ui.add_space(8.0);
-                                let label = ui.label(RichText::new("Đã xem").font(theme::body(ui, 11.0)).color(p.secondary));
+                                let label = ui.label(RichText::new(tr!("Đã xem", "Seen")).font(theme::body(ui, 11.0)).color(p.secondary));
                                 let mark = egui::Rect::from_center_size(label.rect.left_center() - Vec2::new(8.0, 0.0), Vec2::splat(13.0));
                                 icons::paint(ui.painter(), Icon::Checks, mark, p.secondary);
                             });
@@ -3066,7 +3122,7 @@ impl App {
                 egui::Area::new(egui::Id::new("to_bottom")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
                     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::click());
                     ui.painter().circle_filled(rect.center(), 21.0, p.sidebar);
-                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Xuống tin nhắn mới nhất");
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("Xuống tin nhắn mới nhất", "Jump to latest message"));
                     let center = rect.center();
                     ui.painter().circle_stroke(center, 21.0, egui::Stroke::new(1.0_f32, p.separator));
                     let color = if resp.hovered() { p.text } else { p.secondary };
@@ -3168,11 +3224,11 @@ impl App {
                     ui.painter().image(texture.id, img_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
                 }
                 Ok(egui::load::TexturePoll::Pending { .. }) => {
-                    ui.painter().text(screen.center(), Align2::CENTER_CENTER, "Đang tải ảnh…", theme::body(ui, 15.0), Color32::from_white_alpha(200));
+                    ui.painter().text(screen.center(), Align2::CENTER_CENTER, tr!("Đang tải ảnh…", "Loading image…"), theme::body(ui, 15.0), Color32::from_white_alpha(200));
                     ctx.request_repaint_after(Duration::from_millis(100));
                 }
                 Err(_) => {
-                    ui.painter().text(screen.center(), Align2::CENTER_CENTER, "Không tải được ảnh (link có thể đã hết hạn)", theme::body(ui, 15.0), Color32::from_white_alpha(200));
+                    ui.painter().text(screen.center(), Align2::CENTER_CENTER, tr!("Không tải được ảnh (link có thể đã hết hạn)", "Could not load this image. Its link may have expired."), theme::body(ui, 15.0), Color32::from_white_alpha(200));
                 }
             }
             if bg.clicked() && !img_rect.is_negative() && !ctx.pointer_interact_pos().map(|p| img_rect.contains(p)).unwrap_or(false) {
@@ -3180,7 +3236,7 @@ impl App {
             }
 
             bg.context_menu(|ui| {
-                if ui.button("Sao chép ảnh").clicked() {
+                if ui.button(tr!("Sao chép ảnh", "Copy image")).clicked() {
                     copy_image = Some(v.items[v.index].1.clone());
                     ui.close_menu();
                 }
@@ -3190,26 +3246,26 @@ impl App {
             ui.painter().text(egui::pos2(screen.left() + 20.0, screen.top() + 30.0), Align2::LEFT_CENTER, format!("{} / {}", v.index + 1, n), theme::semibold(ui, 14.0), Color32::from_white_alpha(210));
             let bar = egui::Rect::from_min_size(egui::pos2(screen.right() - 345.0, screen.top() + 12.0), Vec2::new(333.0, 36.0));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(Layout::right_to_left(Align::Center)));
-            if child.add(egui::Button::new(RichText::new("×").size(16.0).color(Color32::WHITE)).fill(Color32::from_white_alpha(28)).min_size(Vec2::new(36.0, 34.0))).on_hover_text("Đóng (Esc)").clicked() {
+            if child.add(egui::Button::new(RichText::new("×").size(16.0).color(Color32::WHITE)).fill(Color32::from_white_alpha(28)).min_size(Vec2::new(36.0, 34.0))).on_hover_text(tr!("Đóng (Esc)", "Close (Esc)")).clicked() {
                 close = true;
             }
-            if child.add(egui::Button::new(RichText::new(format!("{:.0}%", v.zoom * 100.0)).color(Color32::WHITE)).fill(Color32::from_white_alpha(28)).min_size(Vec2::new(64.0, 34.0))).on_hover_text("Về kích thước vừa khung (0)").clicked() {
+            if child.add(egui::Button::new(RichText::new(format!("{:.0}%", v.zoom * 100.0)).color(Color32::WHITE)).fill(Color32::from_white_alpha(28)).min_size(Vec2::new(64.0, 34.0))).on_hover_text(tr!("Về kích thước vừa khung (0)", "Fit to window (0)")).clicked() {
                 v.zoom = 1.0;
                 v.offset = Vec2::ZERO;
             }
-            if child.add(egui::Button::new(RichText::new("+").size(18.0).color(Color32::WHITE)).fill(Color32::from_white_alpha(28)).min_size(Vec2::new(36.0, 34.0))).on_hover_text("Phóng to (+)").clicked() {
+            if child.add(egui::Button::new(RichText::new("+").size(18.0).color(Color32::WHITE)).fill(Color32::from_white_alpha(28)).min_size(Vec2::new(36.0, 34.0))).on_hover_text(tr!("Phóng to (+)", "Zoom in (+)")).clicked() {
                 v.zoom = (v.zoom * 1.25).min(24.0);
             }
-            if child.add(egui::Button::new(RichText::new("−").size(18.0).color(Color32::WHITE)).fill(Color32::from_white_alpha(28)).min_size(Vec2::new(36.0, 34.0))).on_hover_text("Thu nhỏ (-)").clicked() {
+            if child.add(egui::Button::new(RichText::new("−").size(18.0).color(Color32::WHITE)).fill(Color32::from_white_alpha(28)).min_size(Vec2::new(36.0, 34.0))).on_hover_text(tr!("Thu nhỏ (-)", "Zoom out (-)")).clicked() {
                 v.zoom = (v.zoom / 1.25).max(0.2);
             }
-            if child.add(egui::Button::new(RichText::new("Lưu").color(Color32::WHITE)).fill(Color32::from_white_alpha(28)).min_size(Vec2::new(56.0, 34.0))).on_hover_text("Lưu ảnh về máy").clicked() {
+            if child.add(egui::Button::new(RichText::new(tr!("Lưu", "Save")).color(Color32::WHITE)).fill(Color32::from_white_alpha(28)).min_size(Vec2::new(56.0, 34.0))).on_hover_text(tr!("Lưu ảnh về máy", "Save image to device")).clicked() {
                 // local file or remote url; saved from a worker thread so the window never blocks
                 let uri = media_uri(&v.items[v.index].1);
                 let source = uri.strip_prefix("file://").map(|p| p.to_string()).unwrap_or(uri);
                 let ext = std::path::Path::new(source.split(['?', '#']).next().unwrap_or("")).extension().and_then(|e| e.to_str()).unwrap_or("jpg").to_string();
                 std::thread::spawn(move || {
-                    if let Some(dest) = rfd::FileDialog::new().set_title("Lưu ảnh").set_file_name(format!("russenger.{ext}")).save_file() {
+                    if let Some(dest) = rfd::FileDialog::new().set_title(tr!("Lưu ảnh", "Save image")).set_file_name(format!("russenger.{ext}")).save_file() {
                         let _ = crate::cache::save_to(&source, &dest);
                     }
                 });
@@ -3234,7 +3290,7 @@ impl App {
                     }
                 }
             }
-            ui.painter().text(egui::pos2(screen.center().x, screen.bottom() - 22.0), Align2::CENTER_CENTER, "Cuộn để phóng to · kéo để di chuyển · nhấp đúp để phóng to nhanh · ← → chuyển ảnh", theme::body(ui, 12.0), Color32::from_white_alpha(120));
+            ui.painter().text(egui::pos2(screen.center().x, screen.bottom() - 22.0), Align2::CENTER_CENTER, tr!("Cuộn để phóng to · kéo để di chuyển · nhấp đúp để phóng to nhanh · ← → chuyển ảnh", "Scroll to zoom · drag to pan · double-click to zoom · ← → switch images"), theme::body(ui, 12.0), Color32::from_white_alpha(120));
         });
 
         if close {
@@ -3317,7 +3373,7 @@ impl App {
                             ui.label(RichText::new(self.store.sender_name(&m.sender)).font(theme::semibold(ui, 13.0)).color(theme::avatar_color(&m.sender)));
                         }
                         if m.reply_text.is_some() || m.reply_id.is_some() {
-                            let quote = m.reply_text.as_deref().unwrap_or("Tin nhắn được trích dẫn");
+                            let quote = m.reply_text.as_deref().unwrap_or(tr!("Tin nhắn được trích dẫn", "Quoted message"));
                             let t: String = quote.chars().take(120).collect();
                             let r = egui::Frame::new().fill(p.accent.gamma_multiply(0.18)).corner_radius(CornerRadius::same(4)).inner_margin(Margin { left: 9, right: 6, top: 3, bottom: 3 }).show(ui, |ui| {
                                 let text = RichText::new(t).font(theme::body(ui, 12.5)).color(if mine { p.text_out } else { p.text });
@@ -3364,7 +3420,7 @@ impl App {
                         }
                         if let (Some(_), Some(r)) = (&m.media_kind, &m.media_ref) {
                             if imageish && !crate::cache::exists(r) {
-                                ui.label(RichText::new("Ảnh đã bị xóa khỏi bộ nhớ đệm").font(theme::body(ui, 12.5)).color(p.secondary));
+                                ui.label(RichText::new(tr!("Ảnh đã bị xóa khỏi bộ nhớ đệm", "This photo is no longer cached")).font(theme::body(ui, 12.5)).color(p.secondary));
                             } else if imageish {
                                 let limit = if is_sticker { Vec2::splat(120.0) } else { Vec2::new(280.0, 320.0) };
                                 let max_size = Vec2::new(limit.x.min(ui.available_width()), limit.y);
@@ -3384,12 +3440,12 @@ impl App {
                                 }
                             } else if let Some(kind) = &m.media_kind {
                                 let label = match kind.as_str() {
-                                    "video" => "▶ Phát video",
-                                    "audio" => "▶ Phát âm thanh",
-                                    _ => "Lưu tệp…",
+                                    "video" => tr!("▶ Phát video", "▶ Play video"),
+                                    "audio" => tr!("▶ Phát âm thanh", "▶ Play audio"),
+                                    _ => tr!("Lưu tệp…", "Save file…"),
                                 };
                                 if !crate::cache::exists(r) {
-                                    ui.label(RichText::new("Tệp đã bị xóa khỏi bộ nhớ đệm").font(theme::body(ui, 12.5)).color(p.secondary));
+                                    ui.label(RichText::new(tr!("Tệp đã bị xóa khỏi bộ nhớ đệm", "This file is no longer cached")).font(theme::body(ui, 12.5)).color(p.secondary));
                                 } else {
                                     let b = ui.button(label);
                                     hits.push((b.rect, if matches!(kind.as_str(), "video" | "audio") { Hit::Play(r.clone()) } else { Hit::File(r.clone()) }));
@@ -3459,14 +3515,14 @@ impl App {
                                 let response = ui.add(button).on_hover_ui(|ui| {
                                     let mut names: Vec<&str> = actors.iter().map(|&actor| {
                                         if actor == self.store.self_id {
-                                            "Bạn"
+                                            tr!("Bạn", "You")
                                         } else if let Some(name) = self.store.contacts.get(actor) {
                                             name.as_str()
                                         } else {
                                             if !self.requested.contains(actor) {
                                                 actions.push(Action::ResolveReactionActor(actor.to_owned()));
                                             }
-                                            "Thành viên chưa rõ tên"
+                                            tr!("Thành viên chưa rõ tên", "Unknown member")
                                         }
                                     }).collect();
                                     names.sort_unstable();
@@ -3490,7 +3546,7 @@ impl App {
                         let quote_id = ui.make_persistent_id((th, &m.id, "quote"));
                         let quote = ui.interact(rect, quote_id, Sense::click())
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Đến tin nhắn gốc");
+                            .on_hover_text(tr!("Đến tin nhắn gốc", "Jump to original message"));
                         if quote.clicked() {
                             actions.push(Action::JumpToQuote { thread: th.to_owned(), reply: m.id.clone() });
                         }
@@ -3529,28 +3585,28 @@ impl App {
                                 }
                             }
                         });
-                        if ui.button("↩ Trả lời").clicked() {
+                        if ui.button(tr!("↩ Trả lời", "↩ Reply")).clicked() {
                             actions.push(Action::StartReply { id: m.id.clone(), text: m.text.clone(), sender: m.sender.clone() });
                             ui.close_menu();
                         }
                         if imageish {
                             if let Some(source) = &m.media_ref {
-                                if ui.button("Sao chép ảnh").clicked() {
+                                if ui.button(tr!("Sao chép ảnh", "Copy image")).clicked() {
                                     actions.push(Action::CopyImage(source.clone()));
                                     ui.close_menu();
                                 }
                             }
                         }
-                        if !m.text.is_empty() && !is_placeholder(&m.text) && ui.button(if imageish { "Sao chép chú thích" } else { "Sao chép" }).clicked() {
+                        if !m.text.is_empty() && !is_placeholder(&m.text) && ui.button(if imageish { tr!("Sao chép chú thích", "Copy caption") } else { tr!("Sao chép", "Copy") }).clicked() {
                             actions.push(Action::Copy(m.text.clone()));
                             ui.close_menu();
                         }
                         if mine && !m.pending {
-                            if !m.text.is_empty() && ui.button("Sửa").clicked() {
+                            if !m.text.is_empty() && ui.button(tr!("Sửa", "Edit")).clicked() {
                                 actions.push(Action::StartEdit { id: m.id.clone(), text: m.text.clone() });
                                 ui.close_menu();
                             }
-                            if ui.button(RichText::new("Thu hồi").color(p.danger)).clicked() {
+                            if ui.button(RichText::new(tr!("Thu hồi", "Unsend")).color(p.danger)).clicked() {
                                 actions.push(Action::Unsend { thread: th.to_string(), id: m.id.clone() });
                                 ui.close_menu();
                             }
@@ -3678,13 +3734,34 @@ impl eframe::App for App {
             crate::tray::hide(ctx);
         }
 
-        // files dragged onto the window, and Ctrl+V with a picture on the clipboard
+        #[cfg(target_os = "macos")]
+        let paste_image = self.paste_monitor.as_ref().is_some_and(|monitor| monitor.take())
+            && ctx.memory(|memory| memory.focused().is_none_or(|id| id == egui::Id::new("composer")));
+
+        if let Some(viewer) = &self.viewer {
+            let copy = ctx.input_mut(|input| {
+                let previous = input.events.len();
+                input.events.retain(|event| !matches!(event, egui::Event::Copy));
+                input.events.len() != previous
+            });
+            if copy {
+                if let Some((_, source)) = viewer.items.get(viewer.index) {
+                    self.copy_image(source.clone());
+                }
+            }
+        }
+
+        // Files dragged onto the window or pasted from the clipboard.
         if let Some(thread) = self.selected.clone().filter(|_| {
-            self.screen == Screen::Main && self.backend.is_some() && self.outgoing.is_none()
+            self.screen == Screen::Main && self.outgoing.is_none()
                 && !self.settings_open && self.viewer.is_none()
         }) {
-            let files: Vec<_> = ctx.input(|input| input.raw.dropped_files.iter()
-                .filter_map(|file| file.path.clone().map(|path| (path, false))).collect());
+            let files: Vec<_> = if self.backend.is_some() {
+                ctx.input(|input| input.raw.dropped_files.iter()
+                    .filter_map(|file| file.path.clone().map(|path| (path, false))).collect())
+            } else {
+                Vec::new()
+            };
             if !files.is_empty() {
                 self.outgoing = Some(OutgoingFiles { thread, files });
             } else {
@@ -3700,7 +3777,7 @@ impl eframe::App for App {
                     self.paste_down = down;
                 }
                 #[cfg(target_os = "macos")]
-                if ctx.input(|i| i.focused && i.modifiers.command && i.key_pressed(egui::Key::V)) {
+                if paste_image {
                     self.paste_clipboard_image(thread);
                 }
             }

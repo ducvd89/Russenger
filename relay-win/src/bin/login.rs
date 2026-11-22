@@ -60,7 +60,7 @@ fn session_header(cookies: Vec<Cookie<'_>>) -> Option<String> {
 fn main() {
     let event_loop = EventLoopBuilder::<Tick>::with_user_event().build();
     let window = WindowBuilder::new()
-        .with_title("Russenger - Đăng nhập Facebook")
+        .with_title(if std::env::var("RUSSENGER_LANGUAGE").as_deref() == Ok("en") { "Russenger - Sign in to Facebook" } else { "Russenger - Đăng nhập Facebook" })
         .with_window_icon(icon())
         .with_inner_size(LogicalSize::new(520.0, 760.0))
         .build(&event_loop)

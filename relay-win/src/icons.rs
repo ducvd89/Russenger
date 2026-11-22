@@ -12,6 +12,8 @@ pub enum Icon {
     Video,
     Phone,
     Attachment,
+    Emoji,
+    Sticker,
     Send,
     Check,
     Checks,
@@ -75,16 +77,25 @@ pub fn paint(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32) {
             (5., 3.),
         ]),
         Icon::Attachment => line(&[
-            (8., 13.),
-            (15., 6.),
-            (18., 6.),
-            (19., 9.),
-            (9., 19.),
-            (5., 19.),
-            (3., 15.),
-            (4., 12.),
-            (14., 2.),
+            (7., 13.), (14., 6.), (15.5, 5.4), (17., 6.), (17.6, 7.5), (17., 9.),
+            (10., 16.), (8.7, 16.5), (7.5, 16.), (7., 14.7), (7.5, 13.5),
+            (15., 6.), (17.5, 5.), (20., 6.), (21., 8.5), (20., 11.),
+            (11., 20.), (8., 21.), (5., 20.), (3.5, 17.5), (3.5, 15.), (5., 12.5), (14., 3.5),
         ]),
+        Icon::Emoji => {
+            painter.circle_stroke(point(12., 12.), 8.7 * scale, stroke);
+            painter.circle_filled(point(8.7, 10.), 1.05 * scale, color);
+            painter.circle_filled(point(15.3, 10.), 1.05 * scale, color);
+            line(&[(8., 14.), (9., 15.5), (10.5, 16.5), (12., 16.9), (13.5, 16.5), (15., 15.5), (16., 14.)]);
+        }
+        Icon::Sticker => {
+            line(&[(20.5, 13.), (20.5, 6.5), (19.5, 4.5), (17.5, 3.5), (6.5, 3.5),
+                   (4.5, 4.5), (3.5, 6.5), (3.5, 17.5), (4.5, 19.5), (6.5, 20.5),
+                   (13., 20.5), (20.5, 13.), (16., 13.), (14., 14.), (13., 16.), (13., 20.5)]);
+            painter.circle_filled(point(9., 9.), 1.05 * scale, color);
+            painter.circle_filled(point(15., 9.), 1.05 * scale, color);
+            line(&[(8., 13.), (9.5, 14.2), (11., 14.7)]);
+        }
         Icon::Send => {
             line(&[(3., 4.), (21., 12.), (3., 20.), (7., 12.), (3., 4.)]);
             line(&[(7., 12.), (16., 12.)]);
@@ -99,6 +110,22 @@ pub fn paint(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32) {
             line(&[(12., 7.), (12., 12.), (15., 14.)]);
         }
     }
+}
+
+pub fn composer_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    active: bool,
+    palette: &crate::theme::Palette,
+    label: &str,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(38.0, 38.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let fill = if active { palette.row_selected } else if response.hovered() { palette.row_hover } else { palette.input };
+    let color = if active || response.hovered() { palette.text } else { palette.secondary };
+    ui.painter().rect_filled(rect, 10, fill);
+    paint(ui.painter(), icon, Rect::from_center_size(rect.center(), vec2(22.0, 22.0)), color);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label)
 }
 
 pub fn button(ui: &mut egui::Ui, icon: Icon, enabled: bool, size: f32, color: Color32, label: &str) -> egui::Response {

@@ -3,9 +3,13 @@
 mod app;
 mod backend;
 mod cache;
+#[cfg(target_os = "macos")]
+#[path = "macos/paste.rs"]
+mod paste;
 mod db;
 mod emoji;
 mod icons;
+mod i18n;
 mod model;
 #[cfg_attr(target_os = "macos", path = "macos/notify.rs")]
 mod notify;

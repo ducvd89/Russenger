@@ -225,7 +225,7 @@ pub fn call(thread_url: &str, video: bool, cookies: &str) -> bool {
     let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("russenger-call.exe")));
     let Some(exe) = exe.filter(|p| p.exists()) else { return false };
     let mut cmd = Command::new(exe);
-    cmd.args([thread_url, if video { "video" } else { "audio" }]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.env(crate::i18n::ENV, crate::i18n::current().code()).args([thread_url, if video { "video" } else { "audio" }]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
     match cmd.spawn() {
         Ok(mut child) => {
             if let Some(mut stdin) = child.stdin.take() {
@@ -243,7 +243,7 @@ pub fn play(target: &str) {
     match player.filter(|p| p.exists()) {
         Some(exe) => {
             let mut cmd = Command::new(exe);
-            cmd.arg(target).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            cmd.env(crate::i18n::ENV, crate::i18n::current().code()).arg(target).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
             let _ = cmd.spawn();
         }
         None => open_url(target),

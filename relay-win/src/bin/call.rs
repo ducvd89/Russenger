@@ -204,6 +204,13 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let Some(url) = args.next() else { return };
     let video = args.next().as_deref() == Some("video");
+    let english = std::env::var("RUSSENGER_LANGUAGE").as_deref() == Ok("en");
+    let title = match (video, english) {
+        (true, true) => "Russenger - Video call",
+        (false, true) => "Russenger - Voice call",
+        (true, false) => "Russenger - Gọi video",
+        (false, false) => "Russenger - Gọi thoại",
+    };
 
     let mut cookies = String::new();
     let _ = std::io::stdin().read_to_string(&mut cookies);
@@ -213,7 +220,7 @@ fn main() {
     let event_loop = EventLoopBuilder::<Tick>::with_user_event().build();
     // The page that places the call stays hidden: only the call window Facebook opens is shown.
     let window = WindowBuilder::new()
-        .with_title(if video { "Russenger - Gọi video" } else { "Russenger - Gọi thoại" })
+        .with_title(title)
         .with_inner_size(LogicalSize::new(1000.0, 720.0))
         .with_window_icon(icon())
         .with_visible(false)

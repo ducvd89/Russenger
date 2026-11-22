@@ -3275,6 +3275,7 @@ name = "russenger"
 version = "1.0.0"
 dependencies = [
  "arboard",
+ "block2 0.6.2",
  "chrono",
  "eframe",
  "egui_extras",

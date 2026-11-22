@@ -77,11 +77,22 @@ pub fn show(hwnd: isize) {
 }
 
 /// Create the tray icon. The returned value must be kept alive for the icon to stay.
-pub fn create(hwnd: isize) -> Option<TrayIcon> {
+fn localized_menu() -> Option<Menu> {
     let menu = Menu::new();
-    let open = MenuItem::with_id("open", "Mở Russenger", true, None);
-    let quit = MenuItem::with_id("quit", "Thoát", true, None);
+    let open = MenuItem::with_id("open", crate::i18n::tr!("Mở Russenger", "Open Russenger"), true, None);
+    let quit = MenuItem::with_id("quit", crate::i18n::tr!("Thoát", "Quit"), true, None);
     menu.append_items(&[&open, &quit]).ok()?;
+    Some(menu)
+}
+
+pub fn update_language(tray: &TrayIcon) {
+    if let Some(menu) = localized_menu() {
+        tray.set_menu(Some(Box::new(menu)));
+    }
+}
+
+pub fn create(hwnd: isize) -> Option<TrayIcon> {
+    let menu = localized_menu()?;
     let img = image::load_from_memory(include_bytes!("../../assets/icon.png")).ok()?.to_rgba8();
     let (w, h) = (img.width(), img.height());
     let icon = tray_icon::Icon::from_rgba(img.into_raw(), w, h).ok()?;

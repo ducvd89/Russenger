@@ -69,13 +69,13 @@ pub fn call(thread_url: &str, video: bool, cookies: &str) -> bool {
         .and_then(|exe| exe.parent()?.parent().map(PathBuf::from)) else { return false };
     let helper = contents.join("Helpers/Russenger Call.app/Contents/MacOS/russenger-call");
     let Ok(mut child) = Command::new(helper)
-        .args([thread_url, if video { "video" } else { "audio" }])
+        .env(crate::i18n::ENV, crate::i18n::current().code()).args([thread_url, if video { "video" } else { "audio" }])
         .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
     let sent = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(cookies.as_bytes()).is_ok());
     std::thread::spawn(move || {
         let status = child.wait();
         if sent && status.is_ok_and(|status| !status.success()) {
-            toast("Russenger", "Không mở được cửa sổ gọi. Hãy kiểm tra phiên đăng nhập.", "call");
+            toast("Russenger", crate::i18n::tr!("Không mở được cửa sổ gọi. Hãy kiểm tra phiên đăng nhập.", "Could not open the call window. Check your sign-in session."), "call");
         }
     });
     sent
@@ -85,7 +85,7 @@ pub fn play(target: &str) {
     if let Some(url) = web_url(target) {
         if let Some(exe) = crate::paths::sibling_executable("russenger-player") {
             let mut command = Command::new(exe);
-            command.arg(url);
+            command.env(crate::i18n::ENV, crate::i18n::current().code()).arg(url);
             run(command);
         }
         return;

@@ -1081,7 +1081,7 @@ impl Store {
 
     pub fn sender_name(&self, id: &str) -> String {
         if id == self.self_id {
-            return "Bạn".into();
+            return crate::i18n::tr!("Bạn", "You").into();
         }
         self.contacts.get(id).cloned().unwrap_or_else(|| id.to_string())
     }

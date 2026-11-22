@@ -66,11 +66,22 @@ unsafe extern "C-unwind" fn reopen(_: &AnyObject, _: Sel, _: &NSApplication, _: 
     Bool::YES
 }
 
-pub fn create(ctx: Context) -> Option<TrayIcon> {
+fn localized_menu() -> Option<Menu> {
     let menu = Menu::new();
-    let open = MenuItem::with_id("open", "Mở Russenger", true, None);
-    let quit = MenuItem::with_id("quit", "Thoát Russenger", true, None);
+    let open = MenuItem::with_id("open", crate::i18n::tr!("Mở Russenger", "Open Russenger"), true, None);
+    let quit = MenuItem::with_id("quit", crate::i18n::tr!("Thoát Russenger", "Quit Russenger"), true, None);
     menu.append_items(&[&open, &quit]).ok()?;
+    Some(menu)
+}
+
+pub fn update_language(tray: &TrayIcon) {
+    if let Some(menu) = localized_menu() {
+        tray.set_menu(Some(Box::new(menu)));
+    }
+}
+
+pub fn create(ctx: Context) -> Option<TrayIcon> {
+    let menu = localized_menu()?;
     let img = image::load_from_memory(include_bytes!("../../../assets/icon-macos-menubar.png")).ok()?.to_rgba8();
     let (width, height) = img.dimensions();
     let icon = tray_icon::Icon::from_rgba(img.into_raw(), width, height).ok()?;

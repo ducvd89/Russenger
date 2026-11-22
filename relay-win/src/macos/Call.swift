@@ -3,6 +3,10 @@ import CryptoKit
 import WebKit
 
 private let browserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
+private func localized(_ vi: String, _ en: String) -> String {
+    ProcessInfo.processInfo.environment["RUSSENGER_LANGUAGE"] == "en" ? en : vi
+}
+
 private func isMessengerHost(_ host: String) -> Bool {
     host == "facebook.com" || host.hasSuffix(".facebook.com") ||
         host == "messenger.com" || host.hasSuffix(".messenger.com")
@@ -23,7 +27,7 @@ private func profileID(for account: String) -> UUID {
 
 private enum CallMode: String {
     case audio, video
-    var title: String { self == .audio ? "Gọi thoại" : "Gọi video" }
+    var title: String { self == .audio ? localized("Gọi thoại", "Voice call") : localized("Gọi video", "Video call") }
     var labels: String {
         self == .audio ? "voice call|audio call|gọi thoại|gọi âm thanh" : "video call|gọi video"
     }
@@ -36,7 +40,7 @@ private final class CallApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     private let cookies: [HTTPCookie]
     private let profile: UUID
     private let testing: Bool
-    private let status = NSTextField(wrappingLabelWithString: "Đang mở cuộc trò chuyện…")
+    private let status = NSTextField(wrappingLabelWithString: localized("Đang mở cuộc trò chuyện…", "Opening conversation…"))
     private var launcher: NSWindow?
     private var popup: NSWindow?
     private var webView: WKWebView?
@@ -164,9 +168,9 @@ private final class CallApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         }
         launcher?.orderOut(nil)
         let alert = NSAlert()
-        alert.messageText = "Không mở được cuộc gọi"
+        alert.messageText = localized("Không mở được cuộc gọi", "Could not open the call")
         alert.informativeText = message
-        alert.addButton(withTitle: "Đóng")
+        alert.addButton(withTitle: localized("Đóng", "Close"))
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
         NSApp.terminate(nil)
@@ -175,8 +179,8 @@ private final class CallApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     private func tryCall() {
         if ProcessInfo.processInfo.systemUptime >= deadline {
             fail(attempted
-                ? "Messenger chưa mở cửa sổ cuộc gọi. Hãy kiểm tra thông báo của Facebook trước khi thử lại."
-                : "Messenger chưa hiện nút gọi cho cuộc trò chuyện này.")
+                ? localized("Messenger chưa mở cửa sổ cuộc gọi. Hãy kiểm tra thông báo của Facebook trước khi thử lại.", "Messenger did not open the call window. Check Facebook before trying again.")
+                : localized("Messenger chưa hiện nút gọi cho cuộc trò chuyện này.", "Messenger did not show a call button for this conversation."))
             return
         }
         guard !attempted, !evaluating, let view = webView, let current = view.url,
@@ -185,7 +189,7 @@ private final class CallApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
            current.path.hasPrefix("/login") || current.path.hasPrefix("/checkpoint") {
             deadline = ProcessInfo.processInfo.systemUptime + 30
             if launcher.alphaValue == 0 {
-                status.stringValue = "Đăng nhập hoặc xác thực với Facebook để tiếp tục cuộc gọi."
+                status.stringValue = localized("Đăng nhập hoặc xác thực với Facebook để tiếp tục cuộc gọi.", "Sign in or verify your Facebook account to continue.")
                 showWindow(launcher)
             }
             return
@@ -231,20 +235,20 @@ private final class CallApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
             switch result as? String {
             case "pin":
                 deadline = ProcessInfo.processInfo.systemUptime + (testing ? 3 : 30)
-                status.stringValue = "Nhập PIN trong Messenger. Russenger sẽ gọi sau khi khôi phục xong."
+                status.stringValue = localized("Nhập PIN trong Messenger. Russenger sẽ gọi sau khi khôi phục xong.", "Enter your PIN in Messenger. Russenger will start the call after restoration.")
                 if !testing, let launcher, launcher.alphaValue == 0 {
                     showWindow(launcher)
                 }
             case "blocked":
                 deadline = ProcessInfo.processInfo.systemUptime + (testing ? 3 : 30)
-                status.stringValue = "Hoàn tất thông báo của Messenger để tiếp tục cuộc gọi."
+                status.stringValue = localized("Hoàn tất thông báo của Messenger để tiếp tục cuộc gọi.", "Complete the Messenger prompt to continue.")
             default:
                 if let point = result as? [Double], point.count == 2,
                    popup == nil, view.url == current,
                    clickInWebView(view, x: point[0], y: point[1]) {
                     attempted = true
                     deadline = ProcessInfo.processInfo.systemUptime + (testing ? 3 : 15)
-                    status.stringValue = "Đang chờ Messenger mở cửa sổ cuộc gọi…"
+                    status.stringValue = localized("Đang chờ Messenger mở cửa sổ cuộc gọi…", "Waiting for Messenger to open the call window…")
                 }
             }
         }
@@ -340,7 +344,7 @@ private final class CallApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         guard webView === self.webView, (error as NSError).code != NSURLErrorCancelled, !testing else { return }
-        fail("Không tải được cuộc trò chuyện từ Facebook. Hãy thử gọi lại.")
+        fail(localized("Không tải được cuộc trò chuyện từ Facebook. Hãy thử gọi lại.", "Could not load the Facebook conversation. Please try calling again."))
     }
 
     func webViewDidClose(_ webView: WKWebView) {
