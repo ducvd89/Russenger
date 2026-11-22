@@ -74,6 +74,14 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+#[cfg(target_os = "macos")]
+fn window_icon() -> egui::IconData {
+    // An explicit empty icon disables eframe's runtime override. The Dock can
+    // then use the icon from the app bundle whether Russenger is running or not.
+    egui::IconData::default()
+}
+
+#[cfg(not(target_os = "macos"))]
 fn window_icon() -> egui::IconData {
     let img = image::load_from_memory(include_bytes!("../../assets/icon.png")).map(|i| i.to_rgba8());
     match img {

@@ -87,7 +87,6 @@ fn tab_of(t: &Thread) -> Option<Tab> {
 
 /// What a click on a spot inside a bubble does (the bubble itself also senses clicks).
 enum Hit {
-    Quote,
     Url(String),
     Image(String),
     Play(String),
@@ -192,7 +191,7 @@ pub struct App {
     tray_on: bool,
     sidebar_w: f32,
     unread_only: bool,
-    keep_in_unread: Option<String>,
+    unread_list_members: HashSet<String>,
     mention_idx: usize,
     mention_at: Option<usize>,
     mention_dismissed_at: Option<usize>,
@@ -777,7 +776,7 @@ impl App {
             tray_on: db_tray,
             sidebar_w,
             unread_only: false,
-            keep_in_unread: None,
+            unread_list_members: HashSet::new(),
             mention_idx: 0,
             mention_at: None,
             mention_dismissed_at: None,
@@ -1027,6 +1026,12 @@ impl App {
             if let Some(db) = &self.store.db {
                 db.commit();
             }
+            if self.unread_list_members.iter().any(|id| !self.store.threads.contains_key(id)) {
+                self.unread_list_members = self.unread_list_members.drain()
+                    .map(|id| self.store.canonical_thread(&id))
+                    .filter(|id| self.store.threads.contains_key(id))
+                    .collect();
+            }
             if let Some(sel) = self.selected.clone() {
                 let canon = self.store.canonical_thread(&sel);
                 if canon != sel {
@@ -1159,6 +1164,12 @@ impl App {
     }
 
     fn mark_read(&mut self, thread: &str) {
+        // A notification or an incoming message can mark a chat read before the list is drawn.
+        if self.unread_only && self.tab == Tab::Chats && self.search.is_empty()
+            && self.store.threads.get(thread).is_some_and(|t| t.unread && tab_of(t) == Some(Tab::Chats))
+        {
+            self.unread_list_members.insert(thread.to_owned());
+        }
         let prev_synced = self.store.threads.get(thread).map(|t| t.synced_read_up_to).unwrap_or(0.0);
         let thread_ts = self.store.threads.get(thread).map(|t| t.last_activity).unwrap_or(0.0);
         let stored_read = self.store.threads.get(thread).map(|t| t.read_up_to).unwrap_or(0.0);
@@ -1372,9 +1383,6 @@ impl App {
         match a {
             Action::Select(raw_id) => {
                 let id = self.store.canonical_thread(&raw_id);
-                if self.unread_only && self.tab == Tab::Chats {
-                    self.keep_in_unread = Some(id.clone());
-                }
                 self.store.ensure_loaded(&id);
                 self.seen_len = self.store.messages.get(&id).map(|l| l.len()).unwrap_or(0);
                 if self.selected.as_deref() != Some(&id) {
@@ -1773,7 +1781,12 @@ impl App {
                     if ui.checkbox(&mut self.autostart, if cfg!(windows) { "Khởi động cùng Windows" } else { "Mở khi đăng nhập macOS" }).changed() {
                         notify::set_autostart(self.autostart);
                     }
-                    if ui.checkbox(&mut self.tray_on, "Tiếp tục chạy nền khi đóng cửa sổ").changed() {
+                    let background_label = if cfg!(target_os = "macos") {
+                        "Đóng cửa sổ và giữ app chạy trên thanh menu"
+                    } else {
+                        "Tiếp tục chạy nền khi đóng cửa sổ"
+                    };
+                    if ui.checkbox(&mut self.tray_on, background_label).changed() {
                         if let Some(db) = &self.store.db {
                             db.set_setting("tray", if self.tray_on { "on" } else { "off" });
                         }
@@ -1813,7 +1826,11 @@ impl App {
                 egui::Frame::new().fill(p.sidebar).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(28)).show(ui, |ui| {
                     ui.set_width(340.0);
                     ui.vertical_centered(|ui| {
-                        ui.add(egui::Image::from_bytes("bytes://russenger-icon.png", include_bytes!("../../assets/icon-512.png").as_slice()).fit_to_exact_size(Vec2::splat(84.0)));
+                        #[cfg(target_os = "macos")]
+                        let logo = include_bytes!("../../assets/icon-macos.png").as_slice();
+                        #[cfg(not(target_os = "macos"))]
+                        let logo = include_bytes!("../../assets/icon-512.png").as_slice();
+                        ui.add(egui::Image::from_bytes("bytes://russenger-icon.png", logo).fit_to_exact_size(Vec2::splat(84.0)));
                         ui.add_space(10.0);
                         ui.label(RichText::new("Russenger").font(theme::semibold(ui, 26.0)).color(p.text));
                         ui.label(RichText::new(if cfg!(windows) { "Messenger gốc, chạy native trên Windows" } else { "Messenger cho macOS" }).color(p.secondary).font(theme::body(ui, 13.0)));
@@ -2026,7 +2043,6 @@ impl App {
                         };
                         if draw_chip(ui, "Tất cả", !self.unread_only) {
                             self.unread_only = false;
-                            self.keep_in_unread = None;
                         }
                         let unread_lbl = if chats_unread_n > 0 {
                             format!("Chưa đọc · {chats_unread_n}")
@@ -2035,7 +2051,6 @@ impl App {
                         };
                         if draw_chip(ui, &unread_lbl, self.unread_only) {
                             self.unread_only = !self.unread_only;
-                            self.keep_in_unread = None;
                         }
                     } else {
                         // truncated: a long community name must not force the panel wider than the user set
@@ -2046,15 +2061,26 @@ impl App {
 
                 let q = self.search.to_lowercase();
                 let filter_unread = q.is_empty() && self.tab == Tab::Chats && self.unread_only;
+                if !filter_unread {
+                    self.unread_list_members.clear();
+                }
                 // searching looks through every tab; otherwise only the selected one
                 let mut list: Vec<&Thread> = self
                     .store
                     .threads
                     .values()
                     .filter(|t| if q.is_empty() { tab_of(t).as_ref() == Some(&self.tab) } else { tab_of(t).is_some() })
-                    .filter(|t| !filter_unread || t.unread || self.keep_in_unread.as_deref() == Some(t.id.as_str()))
+                    .filter(|t| !filter_unread || t.unread || self.unread_list_members.contains(&t.id))
                     .filter(|t| q.is_empty() || self.store.display_name(t).to_lowercase().contains(&q))
                     .collect();
+                if filter_unread {
+                    // Keep rows in this list even when another device marks them read.
+                    for thread in list.iter().filter(|t| t.unread) {
+                        if !self.unread_list_members.contains(&thread.id) {
+                            self.unread_list_members.insert(thread.id.clone());
+                        }
+                    }
+                }
                 list.sort_by(|a, b| b.last_activity.total_cmp(&a.last_activity));
 
                 let text_spacing = theme::text_scale(ui).max(1.0);
@@ -2878,7 +2904,8 @@ impl App {
             let msgs = self.store.messages.get(&th_id).unwrap_or(&empty);
             let metas = row_metas(msgs);
             let is_group = thread.is_group();
-            let max_w = (ui.available_width() * 0.68).clamp(220.0, 560.0);
+            let chat_width = ui.available_width();
+            let max_w = (chat_width * 0.68).clamp(220.0, 560.0).min(chat_width);
             let stuck = *self.stuck_bottom.get(&th_id).unwrap_or(&true);
             let (user_scrolled, wheel_y, pointer) = ctx.input(|i| {
                 (i.smooth_scroll_delta.y != 0.0 || i.raw_scroll_delta.y != 0.0, i.raw_scroll_delta.y, i.pointer.hover_pos())
@@ -2912,7 +2939,14 @@ impl App {
             } else {
                 None
             };
-            let out = egui::ScrollArea::vertical().id_salt(&th_id).stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+            let out = egui::ScrollArea::vertical()
+                .id_salt(&th_id)
+                .horizontal_scroll_offset(0.0)
+                .stick_to_bottom(jump.is_none())
+                .animated(false)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                let lane = ui.max_rect().x_range();
                 ui.add_space(8.0);
                 ui.vertical_centered(|ui| {
                     let busy = self.store.history_busy || older_busy;
@@ -2941,36 +2975,38 @@ impl App {
                         ^ (u64::from(m.pending) << 6)
                         ^ (u64::from(is_group) << 7);
                     let top = ui.cursor().top();
-                    if let Some((target, align)) = &jump {
-                        if target == &m.id {
-                            ui.scroll_to_rect_animation(
-                                egui::Rect::from_min_size(egui::pos2(clip.center().x, top), Vec2::splat(1.0)),
-                                Some(*align),
-                                egui::style::ScrollAnimation::none(),
-                            );
-                        }
-                    }
+                    let jump_align = jump.as_ref().filter(|(target, _)| target == &m.id).map(|(_, align)| *align);
                     if let Some(&(old_sig, h)) = heights.get(&m.id) {
                         let img_unloaded = imageish && crate::cache::exists(m.media_ref.as_deref().unwrap_or("")) && h < 64.0;
                         // far above or below the visible part: keep the space, skip the drawing
-                        if old_sig == sig && !img_unloaded && (top + h < clip.top() - 400.0 || top > clip.bottom() + 400.0) {
+                        if jump_align.is_none() && old_sig == sig && !img_unloaded && (top + h < clip.top() - 400.0 || top > clip.bottom() + 400.0) {
                             ui.allocate_exact_size(Vec2::new(1.0, (h - gap).max(0.0)), Sense::hover());
                             continue;
                         }
                     }
-                    if meta.new_day {
-                        ui.add_space(6.0);
-                        chip(ui, &day_label(m.ts), p.chip);
-                        ui.add_space(6.0);
-                    }
-                    self.draw_message(ui, p, &th_id, m, meta, max_w, is_group, &mut actions);
-                    if is_seen {
-                        ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
-                            ui.add_space(8.0);
-                            let label = ui.label(RichText::new("Đã xem").font(theme::body(ui, 11.0)).color(p.secondary));
-                            let mark = egui::Rect::from_center_size(label.rect.left_center() - Vec2::new(8.0, 0.0), Vec2::splat(13.0));
-                            icons::paint(ui.painter(), Icon::Checks, mark, p.secondary);
-                        });
+                    // A wide widget may expand egui's content rectangle. Each row uses
+                    // the viewport's original bounds so that expansion cannot shift later rows.
+                    let row_rect = egui::Rect::from_x_y_ranges(lane, top..=top.max(ui.max_rect().bottom()));
+                    let row = ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
+                        if meta.new_day {
+                            ui.add_space(6.0);
+                            chip(ui, &day_label(m.ts), p.chip);
+                            ui.add_space(6.0);
+                        }
+                        self.draw_message(ui, p, &th_id, m, meta, max_w, is_group, &mut actions);
+                        if is_seen {
+                            ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
+                                ui.add_space(8.0);
+                                let label = ui.label(RichText::new("Đã xem").font(theme::body(ui, 11.0)).color(p.secondary));
+                                let mark = egui::Rect::from_center_size(label.rect.left_center() - Vec2::new(8.0, 0.0), Vec2::splat(13.0));
+                                icons::paint(ui.painter(), Icon::Checks, mark, p.secondary);
+                            });
+                        }
+                    });
+                    if let Some(align) = jump_align {
+                        let rect = row.response.rect;
+                        let align = if rect.height() > clip.height() { Align::Min } else { align };
+                        ui.scroll_to_rect(rect, Some(align));
                     }
                     ui.add_space(if meta.last { 8.0 } else { 2.0 });
                     heights.insert(m.id.clone(), (sig, ui.cursor().top() - top));
@@ -3243,10 +3279,8 @@ impl App {
             if avatar_col > 0.0 {
                 ui.add_space(avatar_col);
             }
-            let group_rect_x = ui.cursor().left();
-            let _ = group_rect_x;
             let scope = ui.scope(|ui| {
-                ui.set_max_width(max_w);
+                ui.set_max_width(max_w.min(ui.available_width() - side_pad).max(1.0));
                 // own messages hug the right edge of the scope, others the left
                 ui.with_layout(Layout::top_down(if mine { Align::Max } else { Align::Min }), |ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
@@ -3272,6 +3306,7 @@ impl App {
                     // clickable areas inside the bubble (link card, picture); the bubble itself also
                     // senses clicks, so these are resolved from its click position afterwards
                     let mut hits: Vec<(egui::Rect, Hit)> = Vec::new();
+                    let mut quote_rect = None;
                     let frame_resp = egui::Frame::new().fill(fill).corner_radius(cr).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
                         if !mine && is_group && meta.first {
                             ui.label(RichText::new(self.store.sender_name(&m.sender)).font(theme::semibold(ui, 13.0)).color(theme::avatar_color(&m.sender)));
@@ -3280,21 +3315,23 @@ impl App {
                             let quote = m.reply_text.as_deref().unwrap_or("Tin nhắn được trích dẫn");
                             let t: String = quote.chars().take(120).collect();
                             let r = egui::Frame::new().fill(p.accent.gamma_multiply(0.18)).corner_radius(CornerRadius::same(4)).inner_margin(Margin { left: 9, right: 6, top: 3, bottom: 3 }).show(ui, |ui| {
-                                ui.label(RichText::new(t).font(theme::body(ui, 12.5)).color(if mine { p.text_out } else { p.text }));
+                                let text = RichText::new(t).font(theme::body(ui, 12.5)).color(if mine { p.text_out } else { p.text });
+                                ui.add(egui::Label::new(text).selectable(false));
                             });
                             let rr = r.response.rect;
                             let bar = if mine { p.text_out } else { p.accent };
                             ui.painter().rect_filled(egui::Rect::from_min_size(rr.left_top(), Vec2::new(3.0, rr.height())), CornerRadius::same(2), bar);
-                            hits.push((rr, Hit::Quote));
+                            quote_rect = Some(rr);
                         }
                         // shared link / reel / post: a card with picture, source, title and the link itself
                         if let Some(l) = &m.link {
                             let fg = if mine { p.text_out } else { p.text };
                             let sub = if mine { p.time_out } else { p.secondary };
                             let card = egui::Frame::new().fill(Color32::from_black_alpha(55)).corner_radius(CornerRadius::same(10)).show(ui, |ui| {
-                                ui.set_max_width(280.0);
+                                let width = ui.available_width().min(280.0);
+                                ui.set_max_width(width);
                                 if !l.image.is_empty() {
-                                    ui.add(egui::Image::new(media_uri(&l.image)).fit_to_original_size(1.0).max_size(Vec2::new(280.0, 170.0)).corner_radius(CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }));
+                                    ui.add(egui::Image::new(media_uri(&l.image)).fit_to_original_size(1.0).max_size(Vec2::new(width, 170.0)).corner_radius(CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }));
                                 }
                                 egui::Frame::new().inner_margin(Margin::symmetric(9, 6)).show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -3324,7 +3361,9 @@ impl App {
                             if imageish && !crate::cache::exists(r) {
                                 ui.label(RichText::new("Ảnh đã bị xóa khỏi bộ nhớ đệm").font(theme::body(ui, 12.5)).color(p.secondary));
                             } else if imageish {
-                                let resp = ui.add(egui::Image::new(media_uri(r)).fit_to_original_size(1.0).max_size(if is_sticker { Vec2::splat(120.0) } else { Vec2::new(280.0, 320.0) }).corner_radius(CornerRadius::same(if is_sticker { 0 } else { 10 })).sense(Sense::click()));
+                                let limit = if is_sticker { Vec2::splat(120.0) } else { Vec2::new(280.0, 320.0) };
+                                let max_size = Vec2::new(limit.x.min(ui.available_width()), limit.y);
+                                let resp = ui.add(egui::Image::new(media_uri(r)).fit_to_original_size(1.0).max_size(max_size).corner_radius(CornerRadius::same(if is_sticker { 0 } else { 10 })).sense(Sense::click()));
                                 if !has_text && !is_sticker {
                                     let galley = ui.painter().layout_no_wrap(time.clone(), theme::body(ui, 11.0), Color32::WHITE);
                                     let width = galley.size().x + if status.is_some() { 15.0 } else { 0.0 };
@@ -3442,6 +3481,15 @@ impl App {
                     }
 
                     let resp = frame_resp.response.interact(Sense::click());
+                    if let Some(rect) = quote_rect {
+                        let quote_id = ui.make_persistent_id((th, &m.id, "quote"));
+                        let quote = ui.interact(rect, quote_id, Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Đến tin nhắn gốc");
+                        if quote.clicked() {
+                            actions.push(Action::JumpToQuote { thread: th.to_owned(), reply: m.id.clone() });
+                        }
+                    }
                     if let Some(pos) = resp.interact_pointer_pos() {
                         if resp.hovered() && hits.iter().any(|(r, _)| r.contains(pos)) {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -3449,7 +3497,6 @@ impl App {
                         if resp.clicked() {
                             if let Some((_, hit)) = hits.iter().find(|(r, _)| r.contains(pos)) {
                                 actions.push(match hit {
-                                    Hit::Quote => Action::JumpToQuote { thread: th.to_string(), reply: m.id.clone() },
                                     Hit::Url(u) => Action::OpenUrl(u.clone()),
                                     Hit::File(u) => Action::SaveFile(u.clone()),
                                     Hit::Image(id) => Action::ViewImage { thread: th.to_string(), id: id.clone() },
@@ -3719,7 +3766,10 @@ impl eframe::App for App {
         }
 
         match self.screen {
-            Screen::Login => self.draw_login(ctx),
+            Screen::Login => {
+                self.unread_list_members.clear();
+                self.draw_login(ctx);
+            }
             Screen::Main => {
                 self.draw_main(ctx);
                 if self.settings_open {

@@ -25,12 +25,11 @@ cp "$root/LICENSE" "$root/THIRD-PARTY-NOTICES.md" "$app/Contents/Resources/"
 
 iconset="$stage/Russenger.iconset"
 mkdir "$iconset"
+icon="$root/assets/icon-macos.png"
 for size in 16 32 128 256 512; do
-    sips -z "$size" "$size" "$root/assets/icon-512.png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
-    if [ "$size" -lt 512 ]; then
-        retina="$((size * 2))"
-        sips -z "$retina" "$retina" "$root/assets/icon-512.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
-    fi
+    sips -z "$size" "$size" "$icon" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    retina="$((size * 2))"
+    sips -z "$retina" "$retina" "$icon" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil --convert icns "$iconset" --output "$app/Contents/Resources/Russenger.icns"
 
