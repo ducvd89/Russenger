@@ -283,6 +283,37 @@ fn summarize_notifications(batch: &[(String, String, String)]) -> (String, Strin
     ("Russenger".to_string(), tr!("{} tin nhắn mới từ {} cuộc trò chuyện: {}", "{} new messages from {} conversations: {}"; batch.len(), threads.len(), from), "summary".to_string())
 }
 
+fn typing_label(store: &Store, thread: &Thread, ctx: &egui::Context) -> Option<String> {
+    let senders = store.typing.get(&thread.id)?;
+    let next_expiry = senders.values().min()?;
+    ctx.request_repaint_after(next_expiry.saturating_duration_since(Instant::now()));
+
+    let mut names: Vec<_> = senders.keys().filter_map(|id| store.typing_name(thread, id)).collect();
+    names.sort_unstable();
+    let unknown = senders.len() - names.len();
+    if names.is_empty() {
+        return Some(if unknown == 1 {
+            tr!("Có người đang nhập…", "Someone is typing…").to_owned()
+        } else {
+            tr!("{unknown} người đang nhập…", "{unknown} people are typing…";)
+        });
+    }
+    if unknown > 0 {
+        let listed = names.join(", ");
+        return Some(if unknown == 1 {
+            tr!("{listed} và 1 người khác đang nhập…", "{listed} and 1 other are typing…";)
+        } else {
+            tr!("{listed} và {unknown} người khác đang nhập…", "{listed} and {unknown} others are typing…";)
+        });
+    }
+    let (last, others) = names.split_last()?;
+    Some(if others.is_empty() {
+        tr!("{last} đang nhập…", "{last} is typing…";)
+    } else {
+        tr!("{} và {last} đang nhập…", "{} and {last} are typing…"; others.join(", "))
+    })
+}
+
 /// The part of a message around the first match of `q`, for a search result line.
 fn around(text: &str, q: &str) -> String {
     let lt = text.to_lowercase();
@@ -870,6 +901,7 @@ impl App {
         self.more_threads_asked = false;
         self.backend_started = Instant::now();
         self.store.history_state.clear();
+        self.store.typing.clear();
         self.last_read_msg_id.clear();
         let c = self.ctx.clone();
         match Backend::spawn(move || c.request_repaint()) {
@@ -984,6 +1016,7 @@ impl App {
         #[cfg(target_os = "macos")]
         notify::clear_notifications();
         self.store.notifications.clear();
+        self.store.typing.clear();
         // the sign-in window's browser profile keeps Facebook's own cookies; drop them so the next
         // sign-in really asks which account
         for dir in ["webview", "webview-call"] {
@@ -2387,25 +2420,6 @@ impl App {
                 .frame(egui::Frame::new().fill(p.sidebar).inner_margin(Margin::symmetric(14, 0)))
                 .show_inside(ui, |ui| {
                     ui.horizontal_centered(|ui| {
-                        self.draw_thread_avatar(ui, &thread, &name, 38.0, &mut actions);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(&name).font(theme::semibold(ui, 15.0)).color(p.text));
-                            if self.store.typing.get(&th_id).copied().unwrap_or(false) {
-                                ui.label(RichText::new(tr!("đang nhập…", "typing…")).font(theme::body(ui, 12.5)).color(p.accent));
-                            } else if self.store.presence.get(&key).copied().unwrap_or(false) {
-                                ui.label(RichText::new(tr!("đang hoạt động", "active now")).font(theme::body(ui, 12.5)).color(p.accent));
-                            } else if is_e2ee {
-                                ui.horizontal(|ui| {
-                                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                                    icons::paint(ui.painter(), Icon::Lock, rect, p.secondary);
-                                    ui.label(RichText::new(tr!("mã hóa đầu cuối", "end-to-end encrypted")).font(theme::body(ui, 12.5)).color(p.secondary));
-                                });
-                            } else if thread.is_group() {
-                                ui.label(RichText::new(tr!("nhóm", "group")).font(theme::body(ui, 12.5)).color(p.secondary));
-                            }
-                        });
                         // calls run in Facebook's web client (see russenger-call)
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let can = self.cookies.is_some();
@@ -2435,6 +2449,28 @@ impl App {
                                     actions.push(Action::SyncOpenHistory(th_id.clone()));
                                 }
                             }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                self.draw_thread_avatar(ui, &thread, &name, 38.0, &mut actions);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.add_space(8.0);
+                                    ui.add(egui::Label::new(RichText::new(&name).font(theme::semibold(ui, 15.0)).color(p.text)).truncate());
+                                    if let Some(status) = typing_label(&self.store, &thread, ctx) {
+                                        let label = egui::Label::new(RichText::new(&status).font(theme::body(ui, 12.5)).color(p.accent));
+                                        ui.add(label.truncate()).on_hover_text(status);
+                                    } else if self.store.presence.get(&key).copied().unwrap_or(false) {
+                                        ui.label(RichText::new(tr!("đang hoạt động", "active now")).font(theme::body(ui, 12.5)).color(p.accent));
+                                    } else if is_e2ee {
+                                        ui.horizontal(|ui| {
+                                            let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                                            icons::paint(ui.painter(), Icon::Lock, rect, p.secondary);
+                                            ui.label(RichText::new(tr!("mã hóa đầu cuối", "end-to-end encrypted")).font(theme::body(ui, 12.5)).color(p.secondary));
+                                        });
+                                    } else if thread.is_group() {
+                                        ui.label(RichText::new(tr!("nhóm", "group")).font(theme::body(ui, 12.5)).color(p.secondary));
+                                    }
+                                });
+                            });
                         });
                     });
                     let r = ui.max_rect();
@@ -3672,6 +3708,7 @@ impl eframe::App for App {
             }
         }
         self.pump_events();
+        self.store.expire_typing(Instant::now());
         self.pump_login();
         self.pump_image_copy();
         self.check_encrypted_inbox_history();
@@ -3694,18 +3731,16 @@ impl eframe::App for App {
                 }
             }
             if let Some(th) = &self.selected {
-                let unknown_members: Vec<String> = self
-                    .store
-                    .participants
-                    .get(th)
-                    .map(|list| {
-                        list.iter()
-                            .map(|(cid, _)| cid.clone())
-                            .filter(|cid| cid != &self.store.self_id && !self.store.contacts.contains_key(cid) && !self.requested.contains(cid))
-                            .take(5)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let typing = self.store.typing.get(th);
+                let typing_senders = typing.into_iter().flat_map(|senders| senders.keys());
+                let members = self.store.participants.get(th).into_iter().flatten()
+                    .map(|(cid, _)| cid)
+                    .filter(|cid| !typing.is_some_and(|senders| senders.contains_key(*cid)));
+                let unknown_members: Vec<String> = typing_senders.chain(members)
+                    .filter(|cid| *cid != &self.store.self_id && !self.store.contacts.contains_key(*cid) && !self.requested.contains(*cid))
+                    .take(5)
+                    .cloned()
+                    .collect();
                 for cid in unknown_members {
                     self.requested.insert(cid.clone());
                     if let Ok(n) = cid.parse::<i64>() {

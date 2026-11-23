@@ -1,6 +1,7 @@
 use crate::db::Db;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 #[derive(Default, Clone)]
 pub struct Thread {
@@ -116,6 +117,7 @@ pub struct Message {
 
 pub const PAGE: usize = 200;
 pub const DAY_MS: f64 = 86_400_000.0;
+const TYPING_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Placeholder texts the helper uses for attachment-only messages.
 pub fn is_placeholder(text: &str) -> bool {
@@ -134,7 +136,8 @@ pub struct Store {
     pub avatars: HashMap<String, String>,
     pub threads: HashMap<String, Thread>,
     pub messages: HashMap<String, Vec<Message>>,
-    pub typing: HashMap<String, bool>,
+    /// Thread ID -> sender ID -> time when their typing indicator expires.
+    pub typing: HashMap<String, HashMap<String, Instant>>,
     pub presence: HashMap<String, bool>,
     /// (title, body) pairs produced by live incoming messages, drained by the UI for toasts
     pub notifications: Vec<(String, String, String)>,
@@ -247,6 +250,13 @@ impl Store {
             return;
         }
         self.merged_threads.insert(from.to_string(), to.to_string());
+        if let Some(senders) = self.typing.remove(from) {
+            let merged = self.typing.entry(to.to_string()).or_default();
+            for (sender, deadline) in senders {
+                let existing = merged.entry(sender).or_insert(deadline);
+                *existing = (*existing).max(deadline);
+            }
+        }
         if let Some(ts) = self.pre_sync_max_ts.remove(from) {
             let e = self.pre_sync_max_ts.entry(to.to_string()).or_insert(0.0);
             if ts > *e {
@@ -1008,8 +1018,15 @@ impl Store {
                 }
             }
             "typing" => {
-                let th = self.canonical_thread(&s(ev, "thread"));
-                self.typing.insert(th, b(ev, "composing"));
+                let thread = self.canonical_thread(&s(ev, "thread"));
+                let sender = s(ev, "id");
+                if !thread.is_empty() && !sender.is_empty() && sender != "0" && sender != self.self_id {
+                    if b(ev, "composing") {
+                        self.typing.entry(thread).or_default().insert(sender, Instant::now() + TYPING_TIMEOUT);
+                    } else if let Some(senders) = self.typing.get_mut(&thread) {
+                        senders.remove(&sender);
+                    }
+                }
             }
             _ => {}
         }
@@ -1091,12 +1108,57 @@ impl Store {
         }
         self.contacts.get(id).cloned().unwrap_or_else(|| id.to_string())
     }
+
+    pub fn expire_typing(&mut self, now: Instant) {
+        self.typing.retain(|_, senders| {
+            senders.retain(|_, deadline| *deadline > now);
+            !senders.is_empty()
+        });
+    }
+
+    pub fn typing_name<'a>(&'a self, thread: &'a Thread, id: &str) -> Option<&'a str> {
+        self.contacts.get(id).map(String::as_str)
+            .filter(|name| !name.trim().is_empty() && *name != id)
+            .or_else(|| {
+                self.participants.get(&thread.id)?.iter()
+                    .find(|(contact, nickname)| contact == id && !nickname.trim().is_empty())
+                    .map(|(_, nickname)| nickname.as_str())
+            })
+            .or_else(|| {
+                let contact = thread.contact.as_deref().unwrap_or_else(|| thread.id.trim_start_matches("e:"));
+                (!thread.is_group() && contact == id && !thread.name.trim().is_empty() && thread.name != id)
+                    .then_some(thread.name.as_str())
+            })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn typing_tracks_each_sender_across_thread_aliases() {
+        let mut store = Store::default();
+        store.self_id = "9".into();
+        store.apply(&json!({ "type": "thread", "id": "123", "ttype": 2 }));
+        store.apply(&json!({ "type": "participant", "thread": "123", "contact": "1", "nickname": "Mai" }));
+        store.contacts.insert("2".into(), "Minh Anh".into());
+        for id in ["1", "2", "9"] {
+            store.apply(&json!({ "type": "typing", "thread": "123", "id": id, "composing": true }));
+        }
+        store.merge_thread("123", "e:123");
+        let thread = &store.threads["e:123"];
+        assert_eq!(store.typing["e:123"].len(), 2);
+        assert_eq!(store.typing_name(thread, "1"), Some("Mai"));
+        assert_eq!(store.typing_name(thread, "2"), Some("Minh Anh"));
+
+        store.apply(&json!({ "type": "typing", "thread": "123", "id": "1", "composing": false }));
+        assert!(store.typing["e:123"].contains_key("2"));
+        assert!(!store.typing["e:123"].contains_key("1"));
+        store.expire_typing(Instant::now() + TYPING_TIMEOUT);
+        assert!(store.typing.is_empty());
+    }
 
     #[test]
     fn repairs_cached_groups_with_a_stale_direct_contact() {
