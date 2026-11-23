@@ -801,6 +801,7 @@ impl Store {
                     db.save_message(&thread, &m);
                 }
                 let (live, text, sender, msg_ts) = (b(ev, "live"), m.text.clone(), m.sender.clone(), m.ts);
+                let notify_message = !m.system && !sender.is_empty();
                 // A pushed message can precede the corresponding thread metadata.
                 if !thread.is_empty() && !self.threads.contains_key(&thread)
                     && !m.system && msg_ts >= chrono::Utc::now().timestamp_millis() as f64 - DAY_MS
@@ -867,13 +868,18 @@ impl Store {
                                 db.save_thread(t);
                             }
                         }
-                        if !muted && !text.is_empty() {
+                        if !muted && notify_message {
                             let title = self
                                 .threads
                                 .get(&thread)
                                 .map(|t| self.display_name(t))
                                 .unwrap_or_else(|| self.sender_name(&sender));
-                            self.notifications.push((thread.clone(), title, text));
+                            let preview = if text.trim().is_empty() {
+                                crate::i18n::tr!("Tin nhắn mới", "New message").to_owned()
+                            } else {
+                                text
+                            };
+                            self.notifications.push((thread.clone(), title, preview));
                         }
                     }
                 }
@@ -1259,5 +1265,31 @@ mod tests {
         st.apply(&json!({"type": "message", "id": "gal#1", "thread": "t1", "sender": "100", "text": "📷 Photo", "ts": 6000.001}));
         st.apply(&json!({"type": "delete", "id": "gal"}));
         assert!(!st.messages["t1"].iter().any(|m| m.id.starts_with("gal")));
+    }
+
+    #[test]
+    fn notifications_include_live_attachments_and_respect_mute() {
+        let mut store = Store::with_db(None);
+        store.self_id = "self".into();
+        store.apply(&json!({ "type": "thread", "id": "chat", "name": "Chat" }));
+        store.apply(&json!({ "type": "thread", "id": "muted", "name": "Muted", "muted": true }));
+
+        for (id, thread, sender, live) in [
+            ("attachment", "chat", "other", true),
+            ("history", "chat", "other", false),
+            ("own", "chat", "self", true),
+            ("silenced", "muted", "other", true),
+        ] {
+            store.apply(&json!({
+                "type": "message", "id": id, "thread": thread, "sender": sender,
+                "text": "", "ts": 1000.0, "live": live
+            }));
+        }
+
+        assert_eq!(store.notifications.len(), 1);
+        let (thread, title, preview) = &store.notifications[0];
+        assert_eq!(thread, "chat");
+        assert_eq!(title, "Chat");
+        assert!(!preview.is_empty());
     }
 }

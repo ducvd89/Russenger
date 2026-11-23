@@ -813,6 +813,8 @@ impl App {
             });
         }
         if !demo {
+            #[cfg(target_os = "macos")]
+            notify::initialize(&cc.egui_ctx);
             notify::watch_open_requests(cc.egui_ctx.clone());
         }
         #[cfg(windows)]
@@ -845,6 +847,8 @@ impl App {
             }
         } else if app.cookies.is_some() {
             app.screen = Screen::Main;
+            #[cfg(target_os = "macos")]
+            notify::enable_notifications();
             app.start_backend();
         }
         app
@@ -940,11 +944,15 @@ impl App {
         self.paste.clear();
         self.login_status.clear();
         self.screen = Screen::Main;
+        #[cfg(target_os = "macos")]
+        notify::enable_notifications();
         self.start_backend();
     }
 
     /// Delete everything stored for the previous account (messages, keys, pictures).
     fn wipe_account_data(&mut self) {
+        #[cfg(target_os = "macos")]
+        notify::clear_notifications();
         self.backend = None; // stops the helper so its files can be removed
         self.store = Store::with_db(None); // closes relay.db
         let d = vault::data_dir();
@@ -973,6 +981,9 @@ impl App {
     }
 
     fn logout(&mut self) {
+        #[cfg(target_os = "macos")]
+        notify::clear_notifications();
+        self.store.notifications.clear();
         // the sign-in window's browser profile keeps Facebook's own cookies; drop them so the next
         // sign-in really asks which account
         for dir in ["webview", "webview-call"] {
@@ -1818,6 +1829,18 @@ impl App {
                         }
                     });
                     ui.separator();
+                    #[cfg(target_os = "macos")]
+                    {
+                        ui.label(RichText::new(tr!("Thông báo", "Notifications")).font(theme::semibold(ui, 15.0)));
+                        if ui.button(tr!("Gửi thông báo thử", "Send test notification")).clicked() {
+                            notify::test_notification(ctx);
+                        }
+                        ui.label(RichText::new(tr!(
+                            "Bật thông báo cho Russenger trong Cài đặt hệ thống → Thông báo.",
+                            "Allow notifications for Russenger in System Settings → Notifications."
+                        )).color(p.secondary));
+                        ui.separator();
+                    }
                     ui.label(RichText::new(tr!("Bộ nhớ đệm", "Cache")).font(theme::semibold(ui, 15.0)));
                     ui.label(RichText::new(tr!("Ảnh và video đang dùng {}", "Photos and videos use {}"; fmt_bytes(self.cache_used))).color(p.secondary));
                     ui.horizontal_wrapped(|ui| {
@@ -3641,8 +3664,11 @@ impl eframe::App for App {
             }
             #[cfg(target_os = "macos")]
             crate::tray::show(ctx);
-            if !th.is_empty() && th != "summary" && self.screen == Screen::Main && self.store.threads.contains_key(&th) {
-                self.handle(Action::Select(th));
+            if !th.is_empty() && th != "summary" && self.screen == Screen::Main {
+                let thread = self.store.canonical_thread(&th);
+                if self.store.threads.contains_key(&thread) {
+                    self.handle(Action::Select(thread));
+                }
             }
         }
         self.pump_events();
@@ -3784,7 +3810,8 @@ impl eframe::App for App {
         }
 
         // keep the open thread read while the window is focused (incl. after refreshThread brings in new messages)
-        let focused = ctx.input(|i| i.focused);
+        let focused = ctx.input(|i| i.focused)
+            && !crate::tray::PARKED.load(std::sync::atomic::Ordering::Relaxed);
         if focused {
             if let Some(th) = self.selected.clone() {
                 let latest_in = self.latest_incoming_id(&th);
@@ -3820,12 +3847,19 @@ impl eframe::App for App {
             }
         }
 
-        // Toasts for live messages while the window is not focused. Messages arriving close
-        // together are collected and shown as ONE toast (per chat, or a summary over several).
+        // On macOS, only suppress the visible conversation. Batch nearby arrivals into one toast.
+        #[cfg(target_os = "macos")]
+        if focused {
+            let selected = self.selected.as_deref();
+            self.store.notifications.retain(|(thread, _, _)| Some(thread.as_str()) != selected);
+        }
+        #[cfg(windows)]
         if focused {
             self.store.notifications.clear();
+        }
+        if self.store.notifications.is_empty() {
             self.pending_since = None;
-        } else if !self.store.notifications.is_empty() {
+        } else {
             let since = *self.pending_since.get_or_insert_with(Instant::now);
             let ready_at = (since + Duration::from_millis(1500)).max(self.last_toast + Duration::from_secs(4));
             if Instant::now() >= ready_at {

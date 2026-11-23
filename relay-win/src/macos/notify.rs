@@ -1,4 +1,16 @@
 //! macOS notifications and Finder/browser integration.
+use block2::{DynBlock, RcBlock};
+use eframe::egui::Context;
+use objc2::runtime::{Bool, NSObjectProtocol, ProtocolObject};
+use objc2::{define_class, msg_send, AnyThread, DefinedClass};
+use objc2_foundation::{NSBundle, NSError, NSObject, NSString};
+use objc2_user_notifications::{
+    UNAuthorizationOptions, UNMutableNotificationContent, UNNotification,
+    UNNotificationDefaultActionIdentifier, UNNotificationPresentationOptions, UNNotificationRequest,
+    UNNotificationResponse, UNNotificationSound, UNUserNotificationCenter,
+    UNUserNotificationCenterDelegate,
+};
+use std::cell::OnceCell;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -7,6 +19,102 @@ use std::sync::Mutex;
 
 pub static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static OPEN_REQUEST: Mutex<Option<String>> = Mutex::new(None);
+
+thread_local! {
+    // UNUserNotificationCenter holds a weak reference to its delegate.
+    static DELEGATE: OnceCell<objc2::rc::Retained<NotificationDelegate>> = const { OnceCell::new() };
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "RussengerNotificationDelegate"]
+    #[ivars = Context]
+    struct NotificationDelegate;
+
+    unsafe impl NSObjectProtocol for NotificationDelegate {}
+
+    unsafe impl UNUserNotificationCenterDelegate for NotificationDelegate {
+        #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+        fn present(
+            &self,
+            _center: &UNUserNotificationCenter,
+            _notification: &UNNotification,
+            completion: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+        ) {
+            completion.call((UNNotificationPresentationOptions::Banner
+                | UNNotificationPresentationOptions::List
+                | UNNotificationPresentationOptions::Sound,));
+        }
+
+        #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+        fn respond(
+            &self,
+            _center: &UNUserNotificationCenter,
+            response: &UNNotificationResponse,
+            completion: &DynBlock<dyn Fn()>,
+        ) {
+            // SAFETY: Apple's framework exports this immutable NSString constant.
+            if &*response.actionIdentifier() == unsafe { UNNotificationDefaultActionIdentifier } {
+                let thread = response.notification().request().content().threadIdentifier();
+                *OPEN_REQUEST.lock().unwrap() = Some(thread.to_string());
+                self.ivars().request_repaint();
+            }
+            completion.call(());
+        }
+    }
+);
+
+fn notification_center() -> Option<objc2::rc::Retained<UNUserNotificationCenter>> {
+    // The framework requires a bundle identifier. Cargo-run builds have none.
+    NSBundle::mainBundle().bundleIdentifier()?;
+    Some(UNUserNotificationCenter::currentNotificationCenter())
+}
+
+pub fn initialize(ctx: &Context) {
+    let Some(center) = notification_center() else { return };
+    DELEGATE.with(|slot| {
+        slot.get_or_init(|| {
+            let delegate = NotificationDelegate::alloc().set_ivars(ctx.clone());
+            // SAFETY: NSObject's initializer preserves this subclass and its Rust ivars.
+            let delegate: objc2::rc::Retained<NotificationDelegate> = unsafe { msg_send![super(delegate), init] };
+            center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            delegate
+        });
+    });
+}
+
+fn request_authorization(center: &UNUserNotificationCenter, on_granted: impl Fn() + Send + Sync + 'static) {
+    let completion = RcBlock::new(move |granted: Bool, _error: *mut NSError| {
+        if granted.as_bool() {
+            on_granted();
+        }
+    });
+    center.requestAuthorizationWithOptions_completionHandler(
+        UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+        &completion,
+    );
+}
+
+pub fn enable_notifications() {
+    if let Some(center) = notification_center() {
+        request_authorization(&center, || {});
+    }
+}
+
+pub fn clear_notifications() {
+    if let Some(center) = notification_center() {
+        center.removeAllPendingNotificationRequests();
+        center.removeAllDeliveredNotifications();
+    }
+}
+
+pub fn test_notification(ctx: &Context) {
+    initialize(ctx);
+    if let Some(center) = notification_center() {
+        let body = crate::i18n::tr!("Đây là thông báo thử từ Russenger.", "This is a test notification from Russenger.");
+        request_authorization(&center, move || toast("Russenger", body, "test-notification"));
+    }
+}
 
 fn run(mut command: Command) {
     // Reap commands off the UI thread.
@@ -21,20 +129,23 @@ pub fn toast(title: &str, body: &str, tag: &str) {
     toast_for(title, body, tag, "");
 }
 
-pub fn toast_for(title: &str, body: &str, _tag: &str, _thread: &str) {
-    let mut command = Command::new("/usr/bin/osascript");
-    command.args([
-        "-e",
-        "on run argv",
-        "-e",
-        "display notification (item 2 of argv) with title (item 1 of argv)",
-        "-e",
-        "end run",
-        "--",
-        title,
-        body,
-    ]);
-    run(command);
+pub fn toast_for(title: &str, body: &str, tag: &str, thread: &str) {
+    let Some(center) = notification_center() else { return };
+    let content = UNMutableNotificationContent::new();
+    content.setTitle(&NSString::from_str(title));
+    content.setBody(&NSString::from_str(body));
+    content.setSound(Some(&UNNotificationSound::defaultSound()));
+    content.setThreadIdentifier(&NSString::from_str(thread));
+    let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+        &NSString::from_str(tag), &content, None,
+    );
+    let completion = RcBlock::new(|error: *mut NSError| {
+        // SAFETY: A non-null error is live for the duration of the completion block.
+        if let Some(error) = unsafe { error.as_ref() } {
+            eprintln!("Could not schedule a macOS notification (error {}).", error.code());
+        }
+    });
+    center.addNotificationRequest_withCompletionHandler(&request, Some(&completion));
 }
 
 fn web_url(target: &str) -> Option<&str> {
