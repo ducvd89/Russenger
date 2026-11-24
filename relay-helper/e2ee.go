@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	"go.mau.fi/mautrix-meta/pkg/messagix/methods"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 	"go.mau.fi/whatsmeow"
@@ -201,6 +203,9 @@ func reloadE2EE() {
 	}
 	lastE2EEReload = time.Now()
 	if _, _, err := client.LoadMessagesPage(context.Background()); err != nil {
+		if errors.Is(err, httpclient.ErrTokenInvalidated) {
+			emitConnectionError(err)
+		}
 		log.Warn().Err(err).Msg("session reload failed")
 		return
 	}

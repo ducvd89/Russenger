@@ -117,6 +117,7 @@ pub struct App {
     paste: String,
     login_status: String,
     login_rx: Option<Receiver<String>>,
+    reauth_required: bool,
     selected: Option<String>,
     input: String,
     reply: Option<(String, String, String)>,
@@ -749,6 +750,7 @@ impl App {
             .clamp(260.0, 520.0);
 
         let demo = std::env::args().any(|a| a == "--demo");
+        let reauth_required = !demo && db.as_ref().and_then(|db| db.get_setting("reauth_required")).as_deref() == Some("on");
         let (pick_tx, pick_rx) = channel();
 
         let mut app = App {
@@ -760,6 +762,7 @@ impl App {
             paste: String::new(),
             login_status: String::new(),
             login_rx: None,
+            reauth_required,
             selected: None,
             input: String::new(),
             reply: None,
@@ -881,6 +884,8 @@ impl App {
             #[cfg(target_os = "macos")]
             notify::enable_notifications();
             app.start_backend();
+        } else if app.reauth_required {
+            app.screen = Screen::Main;
         }
         app
     }
@@ -966,6 +971,10 @@ impl App {
         let account = cookies.split(';').filter_map(|c| c.trim().strip_prefix("c_user=")).next().unwrap_or("").to_string();
         let saved = self.store.db.as_ref().and_then(|d| d.get_setting("account"));
         if saved.as_deref().map(|a| a != account).unwrap_or(false) {
+            if self.reauth_required {
+                self.login_status = tr!("Hãy đăng nhập lại bằng cùng tài khoản Facebook.", "Sign in again with the same Facebook account.").into();
+                return;
+            }
             self.wipe_account_data();
         }
         if let Some(db) = &self.store.db {
@@ -1023,11 +1032,19 @@ impl App {
             let _ = std::fs::remove_dir_all(vault::data_dir().join(dir));
         }
         vault::clear_cookies();
+        self.set_reauth_required(false);
         self.cookies = None;
         self.backend = None;
         self.selected = None;
         self.screen = Screen::Login;
         self.login_status = tr!("Đã đăng xuất. Đăng nhập lại cùng tài khoản thì tin nhắn đã lưu vẫn còn; đổi tài khoản sẽ xóa dữ liệu cũ.", "Signed out. Sign in with the same account to keep saved messages. Switching accounts clears the old data.").into();
+    }
+
+    fn set_reauth_required(&mut self, required: bool) {
+        self.reauth_required = required;
+        if let Some(db) = &self.store.db {
+            db.set_setting("reauth_required", if required { "on" } else { "off" });
+        }
     }
 
     fn pump_events(&mut self) {
@@ -1106,18 +1123,25 @@ impl App {
                 }
             }
         }
-        if became_ready {
+        if became_ready && !self.store.need_login {
+            if self.reauth_required {
+                self.set_reauth_required(false);
+                self.login_status.clear();
+            }
             if let Some(th) = self.selected.clone() {
                 self.request_refresh(&th);
             }
         }
         if self.store.need_login {
+            self.set_reauth_required(true);
             vault::clear_cookies();
             self.cookies = None;
             self.backend = None;
-            self.screen = Screen::Login;
-            self.login_status = tr!("Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại.", "Your session expired. Please sign in again.").into();
+            self.reconnect_at = None;
+            self.retry = 0;
+            self.login_status.clear();
             self.store.need_login = false;
+            self.store.ready = false;
             self.store.exited = false;
         } else if self.store.exited && self.reconnect_at.is_none() && self.cookies.is_some() {
             // the helper is one-shot: respawn it, waiting longer after every failed attempt
@@ -1372,6 +1396,9 @@ impl App {
     }
 
     fn do_send(&mut self) {
+        if self.reauth_required {
+            return;
+        }
         let text = self.input.trim().to_string();
         let Some(th) = self.selected.clone() else { return };
         if text.is_empty() {
@@ -1933,6 +1960,46 @@ impl App {
         }
     }
 
+    fn draw_reauth(&mut self, ctx: &egui::Context) {
+        let p = theme::palette(self.dark);
+        let busy = self.login_rx.is_some() || (self.backend.is_some() && !self.store.exited);
+        let (sign_in, sign_out) = theme::dialog(ctx, "reauth", p).show(ctx, |ui| {
+            ui.set_width(360.0_f32.min((ctx.screen_rect().width() - 64.0).max(1.0)));
+            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.label(RichText::new(tr!("Đăng nhập lại", "Sign in again")).font(theme::semibold(ui, 20.0)).color(p.text));
+            ui.label(RichText::new(tr!(
+                "Phiên Facebook đã hết hạn. Đăng nhập lại để tiếp tục đồng bộ tin nhắn.",
+                "Your Facebook session expired. Sign in again to resume syncing messages."
+            )).font(theme::body(ui, 13.0)).color(p.secondary));
+            let status = if !self.login_status.is_empty() {
+                Some(self.login_status.as_str())
+            } else if busy {
+                Some(tr!("Đang kết nối lại…", "Reconnecting…"))
+            } else if self.store.exited || (self.cookies.is_some() && self.store.last_error.is_some()) {
+                Some(tr!("Chưa kết nối được. Hãy thử lại.", "Could not connect. Please try again."))
+            } else {
+                None
+            };
+            if let Some(status) = status {
+                ui.label(RichText::new(status).font(theme::body(ui, 12.5)).color(p.secondary));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let sign_in = egui::Button::new(RichText::new(tr!("Đăng nhập bằng Facebook", "Sign in with Facebook")).strong().color(Color32::WHITE))
+                    .fill(p.accent).corner_radius(8).min_size(Vec2::new(160.0, 38.0));
+                let sign_in = ui.add_enabled(!busy, sign_in).clicked();
+                let sign_out = ui.add_enabled(!busy, egui::Button::new(tr!("Đăng xuất", "Sign out")).frame(false)).clicked();
+                (sign_in, sign_out)
+            }).inner
+        }).inner;
+        if sign_out {
+            self.logout();
+        } else if sign_in {
+            self.backend = None;
+            self.reconnect_at = None;
+            self.spawn_login_window();
+        }
+    }
+
     fn draw_login(&mut self, ctx: &egui::Context) {
         let p = theme::palette(self.dark);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.chat_bg)).show(ctx, |ui| {
@@ -2313,12 +2380,14 @@ impl App {
                 }
                 ui.horizontal(|ui| {
                     ui.add_space(10.0);
-                    ui.label(RichText::new(self.status_text()).font(theme::body(ui, 11.5)).color(p.secondary));
-                    if self.store.ready && self.search.trim().is_empty() && ui.small_button(tr!("⟳ Chat cũ hơn", "⟳ Older chats")).on_hover_text(tr!("Tải thêm các cuộc trò chuyện cũ hơn", "Load earlier conversations")).clicked() {
-                        actions.push(Action::MoreThreads);
-                    }
                     if !self.store.ready && self.backend.is_some() && self.store.exited && ui.small_button(tr!("Thử lại", "Retry")).clicked() {
                         actions.push(Action::Retry);
+                    }
+                    let status = self.status_text();
+                    let status_label = egui::Label::new(RichText::new(&status).font(theme::body(ui, 11.5)).color(p.secondary)).truncate();
+                    ui.add(status_label).on_hover_text(status);
+                    if self.store.ready && self.search.trim().is_empty() && ui.small_button(tr!("⟳ Chat cũ hơn", "⟳ Older chats")).on_hover_text(tr!("Tải thêm các cuộc trò chuyện cũ hơn", "Load earlier conversations")).clicked() {
+                        actions.push(Action::MoreThreads);
                     }
                 });
             });
@@ -2654,7 +2723,7 @@ impl App {
                         // completes the tag instead of prematurely sending the half-typed message!
                         let mut picked_mention: Option<MentionCandidate> = None;
                         let mut nav_scrolled = false;
-                        let composer_focused = !self.settings_open && self.outgoing.is_none() && ui.memory(|m| m.has_focus(id));
+                        let composer_focused = !self.reauth_required && !self.settings_open && self.outgoing.is_none() && ui.memory(|m| m.has_focus(id));
                         if composer_focused && !candidates.is_empty() {
                             if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
                                 self.mention_idx = (self.mention_idx + 1) % candidates.len();
@@ -3201,8 +3270,10 @@ impl App {
             }
         });
 
-        for a in actions {
-            self.handle(a);
+        if !self.reauth_required {
+            for a in actions {
+                self.handle(a);
+            }
         }
     }
 
@@ -3700,7 +3771,7 @@ impl eframe::App for App {
             }
             #[cfg(target_os = "macos")]
             crate::tray::show(ctx);
-            if !th.is_empty() && th != "summary" && self.screen == Screen::Main {
+            if !th.is_empty() && th != "summary" && self.screen == Screen::Main && !self.reauth_required {
                 let thread = self.store.canonical_thread(&th);
                 if self.store.threads.contains_key(&thread) {
                     self.handle(Action::Select(thread));
@@ -3814,7 +3885,7 @@ impl eframe::App for App {
 
         // Files dragged onto the window or pasted from the clipboard.
         if let Some(thread) = self.selected.clone().filter(|_| {
-            self.screen == Screen::Main && self.outgoing.is_none()
+            self.screen == Screen::Main && !self.reauth_required && self.outgoing.is_none()
                 && !self.settings_open && self.viewer.is_none()
         }) {
             let files: Vec<_> = if self.backend.is_some() {
@@ -3847,7 +3918,7 @@ impl eframe::App for App {
         // keep the open thread read while the window is focused (incl. after refreshThread brings in new messages)
         let focused = ctx.input(|i| i.focused)
             && !crate::tray::PARKED.load(std::sync::atomic::Ordering::Relaxed);
-        if focused {
+        if focused && !self.reauth_required {
             if let Some(th) = self.selected.clone() {
                 let latest_in = self.latest_incoming_id(&th);
                 let new_in_msg = !latest_in.is_empty() && self.last_read_msg_id.get(&th) != Some(&latest_in);
@@ -3922,6 +3993,11 @@ impl eframe::App for App {
                 self.draw_login(ctx);
             }
             Screen::Main => {
+                if self.reauth_required {
+                    self.draw_main(ctx);
+                    self.draw_reauth(ctx);
+                    return;
+                }
                 self.draw_main(ctx);
                 if self.settings_open {
                     self.draw_settings(ctx);

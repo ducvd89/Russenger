@@ -113,7 +113,7 @@ func main() {
 	}
 
 	if err := connect(cookieStr); err != nil {
-		emit(map[string]any{"type": "error", "msg": err.Error()})
+		emitConnectionError(err)
 		log.Fatal().Err(err).Msg("connect failed")
 	}
 
@@ -306,6 +306,14 @@ func main() {
 	}
 }
 
+func emitConnectionError(err error) {
+	if errors.Is(err, httpclient.ErrTokenInvalidated) {
+		emit(map[string]any{"type": "needLogin"})
+		return
+	}
+	emit(map[string]any{"type": "error", "msg": err.Error()})
+}
+
 func connect(cookieStr string) error {
 	// RELAY_PLATFORM=facebook targets facebook.com (messenger.com was retired in 2026).
 	platform := types.Messenger
@@ -337,7 +345,7 @@ func connect(cookieStr string) error {
 		case *messagix.TransientDisconnectEvent:
 			log.Warn().Err(e.Err).Msg("meta socket disconnected")
 		case *messagix.PermanentErrorEvent:
-			emit(map[string]any{"type": "error", "msg": "connection: " + e.Err.Error()})
+			emitConnectionError(fmt.Errorf("connection: %w", e.Err))
 			os.Exit(1)
 		case *table.LSTable:
 			if n := len(e.LSDeleteThenInsertThread) + len(e.LSUpdateOrInsertThread); n > 0 {
