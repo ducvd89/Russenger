@@ -226,15 +226,41 @@ pub fn call(thread_url: &str, video: bool, cookies: &str) -> bool {
     let Some(exe) = exe.filter(|p| p.exists()) else { return false };
     let mut cmd = Command::new(exe);
     cmd.env(crate::i18n::ENV, crate::i18n::current().code()).args([thread_url, if video { "video" } else { "audio" }]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-    match cmd.spawn() {
-        Ok(mut child) => {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(cookies.as_bytes());
-            }
-            true
+    let Ok(mut child) = cmd.spawn() else { return false };
+    // dropping stdin closes it, so the call window sees the end of the cookies
+    let sent = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(cookies.as_bytes()).is_ok());
+    std::thread::spawn(move || {
+        // The call window explains its own problems in a message box and then exits normally;
+        // a failure exit means it could not even start (bad session, missing WebView2 runtime).
+        if sent && child.wait().is_ok_and(|status| !status.success()) {
+            toast("Russenger", crate::i18n::tr!("Không mở được cửa sổ gọi. Hãy kiểm tra phiên đăng nhập và bản cài WebView2.", "Could not open the call window. Check your sign-in session and the WebView2 runtime."), "call");
         }
-        Err(_) => false,
+    });
+    sent
+}
+
+/// Remove this app's toasts from Action Center (they show message text of the old account).
+pub fn clear_notifications() {
+    let script = "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+         [Windows.UI.Notifications.ToastNotificationManager]::History.Clear($env:RUSSENGER_TOAST_ID)";
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", &b64(&utf16)])
+        .env("RUSSENGER_TOAST_ID", APP_ID)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
     }
+    let _ = cmd.spawn();
+}
+
+pub fn test_notification(_ctx: &eframe::egui::Context) {
+    let body = crate::i18n::tr!("Đây là thông báo thử từ Russenger.", "This is a test notification from Russenger.");
+    toast_for("Russenger", body, "testnotification", "");
 }
 
 /// Play a video or audio file/URL in the small built-in player window.

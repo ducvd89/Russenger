@@ -1455,10 +1455,11 @@ impl App {
 
     /// Delete everything stored for the previous account (messages, keys, pictures).
     fn wipe_account_data(&mut self) -> std::io::Result<()> {
-        #[cfg(target_os = "macos")]
         notify::clear_notifications();
         self.backend = None; // stops the helper so its files can be removed
         let d = vault::data_dir();
+        // the Windows call window's browser profile holds the old account's Facebook session
+        let _ = std::fs::remove_dir_all(d.join("webview-call"));
         cache::clear_account(|| {
             for dir in helper_account_dirs() {
                 clear_helper_account_data(&dir)?;
@@ -1510,7 +1511,6 @@ impl App {
     }
 
     fn logout(&mut self) {
-        #[cfg(target_os = "macos")]
         notify::clear_notifications();
         self.store.notifications.clear();
         self.store.typing.clear();
@@ -2623,16 +2623,22 @@ impl App {
                         }
                     });
                     ui.separator();
-                    #[cfg(target_os = "macos")]
                     {
                         ui.label(RichText::new(tr!("Thông báo", "Notifications")).font(theme::semibold(ui, 15.0)));
                         if ui.button(tr!("Gửi thông báo thử", "Send test notification")).clicked() {
                             notify::test_notification(ctx);
                         }
-                        ui.label(RichText::new(tr!(
+                        #[cfg(target_os = "macos")]
+                        let hint = tr!(
                             "Bật thông báo cho Russenger trong Cài đặt hệ thống → Thông báo.",
                             "Allow notifications for Russenger in System Settings → Notifications."
-                        )).color(p.secondary));
+                        );
+                        #[cfg(windows)]
+                        let hint = tr!(
+                            "Nếu không thấy thông báo, bật Russenger trong Cài đặt → Hệ thống → Thông báo.",
+                            "If nothing appears, turn on Russenger in Settings → System → Notifications."
+                        );
+                        ui.label(RichText::new(hint).color(p.secondary));
                         ui.separator();
                     }
                     ui.label(RichText::new(tr!("Bộ nhớ đệm", "Cache")).font(theme::semibold(ui, 15.0)));
@@ -4767,10 +4773,14 @@ impl eframe::App for App {
             } else {
                 #[cfg(windows)]
                 {
-                    let down = ctx.input(|i| i.focused) && unsafe {
-                        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-                        GetAsyncKeyState(0x11) < 0 && GetAsyncKeyState(0x56) < 0
-                    };
+                    // like macOS: only a paste into the composer (or with nothing focused) sends an
+                    // image, so Ctrl+V in the search box never opens the attachment dialog
+                    let down = ctx.input(|i| i.focused)
+                        && ctx.memory(|memory| memory.focused().is_none_or(|id| id == egui::Id::new("composer")))
+                        && unsafe {
+                            use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+                            GetAsyncKeyState(0x11) < 0 && GetAsyncKeyState(0x56) < 0
+                        };
                     if down && !self.paste_down {
                         self.paste_clipboard_image(thread);
                     }
@@ -4834,15 +4844,10 @@ impl eframe::App for App {
             }
         }
 
-        // On macOS, only suppress the visible conversation. Batch nearby arrivals into one toast.
-        #[cfg(target_os = "macos")]
+        // Only suppress the visible conversation. Batch nearby arrivals into one toast.
         if focused {
             let selected = self.selected.as_deref();
             self.store.notifications.retain(|(thread, _, _)| Some(thread.as_str()) != selected);
-        }
-        #[cfg(windows)]
-        if focused {
-            self.store.notifications.clear();
         }
         if self.store.notifications.is_empty() {
             self.pending_since = None;

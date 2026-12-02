@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::io::Read;
+use std::time::{Duration, Instant};
 use tao::platform::windows::WindowExtWindows;
 use tao::{
     dpi::LogicalSize,
@@ -22,10 +23,12 @@ use wry::{WebViewBuilder, WebViewExtWindows};
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0";
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Tick {
     Poll,
     DebugRead,
+    /// What `probe_script` saw on the page (JSON-encoded).
+    Probe(String),
 }
 
 fn icon() -> Option<tao::window::Icon> {
@@ -96,18 +99,76 @@ fn allow_media_permissions(webview: &wry::WebView) {
     }
 }
 
-/// Press the header's call button once the page has rendered (English + Vietnamese labels).
-/// With `dry` (self-test) it only records that the button exists and never places a call.
-fn click_script(video: bool, dry: bool) -> String {
-    let re = if video { "video call|gọi video|cuộc gọi video" } else { "voice call|audio call|gọi thoại|gọi âm thanh|cuộc gọi thoại|cuộc gọi âm thanh" };
-    let act = if dry { "window.__found=true;" } else { "els[i].click();window.__clicked=true;" };
+/// Look at the page and press the header's call button only when that is safe (English and
+/// Vietnamese labels). Returns "loading", "login", "pin", "blocked", "found" (dry run) or
+/// "clicked". The button must be the only match, unobstructed and stable for 750 ms, so a PIN
+/// prompt or a half-rendered header never receives the click. With `dry` (self-test) it only
+/// records that the button exists and never places a call.
+fn probe_script(video: bool, thread: &str, dry: bool) -> String {
+    let labels = if video { "video call|gọi video" } else { "voice call|audio call|gọi thoại|gọi âm thanh" };
+    let act = if dry { "window.__found = true; return \"found\";" } else { "buttons[0].click(); return \"clicked\";" };
     format!(
-        "(function(){{var re=/{re}/i,done=false,t0=Date.now();\
-         var iv=setInterval(function(){{if(done||Date.now()-t0>30000){{clearInterval(iv);return;}}\
-         var els=document.querySelectorAll('[aria-label]');\
-         for(var i=0;i<els.length;i++){{var l=els[i].getAttribute('aria-label')||'';\
-         if(re.test(l)&&els[i].getAttribute('role')!=='img'){{{act}done=true;break;}}}}}},1000);}})();"
+        r#"(() => {{
+    if (!/(^|\.)(facebook|messenger)\.com$/.test(location.hostname)) return "loading";
+    const path = location.pathname.replace(/\/$/, "");
+    if (path.startsWith("/login") || path.startsWith("/checkpoint")) return "login";
+    if (!["/messages/t/{thread}", "/messages/e2ee/t/{thread}", "/t/{thread}"].includes(path)) return "loading";
+    const pin = [...document.querySelectorAll('[role="dialog"], [aria-modal="true"]')].some(dialog =>
+        dialog.getClientRects().length > 0 && getComputedStyle(dialog).visibility === "visible" &&
+        /enter your pin|restore your chats|nhập.*mã pin|khôi phục.*(tin nhắn|đoạn chat)/i.test(dialog.textContent));
+    if (pin) {{
+        window.russengerCallReadyAt = null;
+        return "pin";
+    }}
+    const labels = /{labels}/i;
+    const buttons = [...document.querySelectorAll('button, [role="button"], a[aria-label]')].filter(button => {{
+        const name = button.getAttribute("aria-label") || button.title || button.getAttribute("data-tooltip-content") || "";
+        const rect = button.getBoundingClientRect();
+        return labels.test(name) && rect.width > 0 && rect.height > 0 && rect.top >= 0 && rect.top < 180 &&
+            !button.disabled && getComputedStyle(button).visibility === "visible" &&
+            !button.closest('[aria-disabled="true"], [aria-hidden="true"], [inert]');
+    }});
+    if (buttons.length !== 1) {{
+        window.russengerCallReadyAt = null;
+        return "loading";
+    }}
+    const rect = buttons[0].getBoundingClientRect();
+    const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+    if (!hit || !buttons[0].contains(hit)) {{
+        window.russengerCallReadyAt = null;
+        return "blocked";
+    }}
+    window.russengerCallReadyAt ??= performance.now();
+    if (performance.now() - window.russengerCallReadyAt < 750) return "loading";
+    {act}
+}})()"#
     )
+}
+
+/// Pull the thread id out of `https://www.facebook.com/messages/t/<digits>`.
+fn thread_id(url: &str) -> Option<&str> {
+    let id = url.strip_prefix("https://www.facebook.com/messages/t/")?.trim_end_matches('/');
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
+
+/// The account the cookies belong to (`c_user`), digits only so it is safe as a folder name.
+fn cookie_account(cookies: &str) -> Option<&str> {
+    cookies.split(';').find_map(|part| {
+        let (name, value) = part.trim().split_once('=')?;
+        (name == "c_user" && !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())).then_some(value)
+    })
+}
+
+fn has_session_cookie(cookies: &str) -> bool {
+    cookies.split(';').any(|part| part.trim().split_once('=').is_some_and(|(name, value)| name == "xs" && !value.is_empty()))
+}
+
+fn message_box(title: &str, text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND};
+    let (title, text) = (wide(title), wide(text));
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+    }
 }
 
 /// This process plus every process it started (WebView2's browser process, call popups...).
@@ -190,11 +251,27 @@ fn visible_popups(main: isize) -> u32 {
     scan_popups(main).count
 }
 
+/// Bring the hidden page forward (once) with what the user needs to do in its title.
+fn show_main(window: &tao::window::Window, shown: &mut bool, title: &str, status: &str) {
+    window.set_title(&format!("{title} - {status}"));
+    if !*shown {
+        window.set_visible(true);
+        window.set_focus();
+        *shown = true;
+    }
+}
+
 pub(super) fn run() {
     let mut args = std::env::args().skip(1);
-    let Some(url) = args.next() else { return };
-    let video = args.next().as_deref() == Some("video");
+    let url = args.next().unwrap_or_default();
+    let video = match args.next().as_deref() {
+        Some("video") => true,
+        Some("audio") => false,
+        _ => std::process::exit(2),
+    };
+    let Some(thread) = thread_id(&url).map(str::to_owned) else { std::process::exit(2) };
     let english = std::env::var("RUSSENGER_LANGUAGE").as_deref() == Ok("en");
+    let tr = move |vi: &'static str, en: &'static str| if english { en } else { vi };
     let title = match (video, english) {
         (true, true) => "Russenger - Video call",
         (false, true) => "Russenger - Voice call",
@@ -204,11 +281,18 @@ pub(super) fn run() {
 
     let mut cookies = String::new();
     let _ = std::io::stdin().read_to_string(&mut cookies);
+    let cookies = cookies.trim().to_owned();
+    let Some(account) = cookie_account(&cookies).map(str::to_owned) else { std::process::exit(2) };
+    if !has_session_cookie(&cookies) {
+        std::process::exit(2);
+    }
 
     let debug_path = std::env::var_os("RUSSENGER_CALL_DEBUG");
+    let dry = debug_path.is_some();
 
     let event_loop = EventLoopBuilder::<Tick>::with_user_event().build();
-    // The page that places the call stays hidden: only the call window Facebook opens is shown.
+    // The page that places the call stays hidden: only the call window Facebook opens is shown,
+    // unless Facebook first needs the user (sign-in, verification or the chat PIN).
     let window = WindowBuilder::new()
         .with_title(title)
         .with_inner_size(LogicalSize::new(1000.0, 720.0))
@@ -218,12 +302,14 @@ pub(super) fn run() {
         .expect("window");
     let main_hwnd = window.hwnd() as isize;
 
-    let _ = std::fs::create_dir_all(data_dir());
-    let mut ctx = wry::WebContext::new(Some(data_dir()));
+    // Each account gets its own browser profile, so a call never runs with another account's
+    // leftover Facebook session or device data.
+    let profile = data_dir().join(&account);
+    let _ = std::fs::create_dir_all(&profile);
+    let mut ctx = wry::WebContext::new(Some(profile));
     let webview = WebViewBuilder::with_web_context(&mut ctx)
         .with_url("about:blank")
         .with_user_agent(UA)
-        .with_initialization_script(&click_script(video, debug_path.is_some()))
         .with_new_window_req_handler(|_| true) // let Facebook open its call popup
         .build(&window)
         .expect("webview (is the WebView2 runtime installed?)");
@@ -234,48 +320,64 @@ pub(super) fn run() {
         let _ = webview.controller().SetIsVisible(true);
     }
     allow_media_permissions(&webview);
-    let seeded = seed_cookies(&webview, cookies.trim());
+    let seeded = seed_cookies(&webview, &cookies);
     let _ = webview.load_url(&url);
 
     let proxy = event_loop.create_proxy();
     std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_millis(1000));
+        std::thread::sleep(Duration::from_millis(500));
         if proxy.send_event(Tick::Poll).is_err() {
             break;
         }
     });
 
     // self-test hook: report whether the hidden page rendered and the button exists (dry run)
-    if debug_path.is_some() {
+    if dry {
         let proxy = event_loop.create_proxy();
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(16));
+            std::thread::sleep(Duration::from_secs(16));
             let _ = proxy.send_event(Tick::DebugRead);
         });
     }
 
-    let started = std::time::Instant::now();
+    let probe = probe_script(video, &thread, dry);
+    let probe_proxy = event_loop.create_proxy();
+    let mut deadline = Instant::now() + Duration::from_secs(30);
+    let mut attempted = false;
+    let mut probing = false;
+    let mut failed = false;
+    let mut main_shown = false;
     let mut popup_seen = false;
-    let mut popup_since: Option<std::time::Instant> = None;
+    let mut popup_since: Option<Instant> = None;
     let mut baseline = 0u32;
     let mut low_polls = 0u32;
-    let mut main_shown = false;
 
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         match event {
             Event::UserEvent(Tick::Poll) => {
-                if main_shown || debug_path.is_some() {
+                if dry {
+                    if !probing {
+                        let proxy = probe_proxy.clone();
+                        probing = webview.evaluate_script_with_callback(&probe, move |r| {
+                            let _ = proxy.send_event(Tick::Probe(r));
+                        }).is_ok();
+                    }
                     return;
                 }
                 let n = visible_popups(main_hwnd);
                 if n > 0 {
-                    let first = *popup_since.get_or_insert_with(std::time::Instant::now);
-                    popup_seen = true;
+                    let first = *popup_since.get_or_insert_with(Instant::now);
+                    if !popup_seen {
+                        popup_seen = true;
+                        // the call window is up: the page that placed it goes back to hiding
+                        window.set_visible(false);
+                        main_shown = false;
+                    }
                     // WebView2 shows a popup as a pair of top-level windows. Take the count in the
                     // first seconds as the baseline: if it drops below that and stays there, the
                     // call window was closed even though a leftover twin remains.
-                    if first.elapsed() < std::time::Duration::from_secs(3) {
+                    if first.elapsed() < Duration::from_secs(3) {
                         baseline = baseline.max(n);
                     }
                     if n < baseline {
@@ -286,14 +388,67 @@ pub(super) fn run() {
                     } else {
                         low_polls = 0;
                     }
-                } else if popup_seen {
+                    return;
+                }
+                if popup_seen {
                     // the call window was closed: nothing left to keep alive
                     *flow = ControlFlow::Exit;
-                } else if started.elapsed() > std::time::Duration::from_secs(45) {
-                    // no call popup appeared (button not found, login page, PIN prompt...): show
-                    // the page so the call can be started by hand
-                    window.set_visible(true);
-                    main_shown = true;
+                    return;
+                }
+                if failed {
+                    return; // the page stays open with the reason in its title until it is closed
+                }
+                if Instant::now() >= deadline {
+                    let reason = if attempted {
+                        tr("Messenger chưa mở cửa sổ cuộc gọi. Hãy kiểm tra thông báo của Facebook trước khi thử lại.", "Messenger did not open the call window. Check Facebook before trying again.")
+                    } else {
+                        tr("Messenger chưa hiện nút gọi cho cuộc trò chuyện này.", "Messenger did not show a call button for this conversation.")
+                    };
+                    if main_shown {
+                        show_main(&window, &mut main_shown, title, reason);
+                        failed = true;
+                    } else {
+                        message_box(tr("Không mở được cuộc gọi", "Could not open the call"), reason);
+                        *flow = ControlFlow::Exit;
+                    }
+                    return;
+                }
+                if !attempted && !probing {
+                    let proxy = probe_proxy.clone();
+                    probing = webview.evaluate_script_with_callback(&probe, move |r| {
+                        let _ = proxy.send_event(Tick::Probe(r));
+                    }).is_ok();
+                }
+            }
+            Event::UserEvent(Tick::Probe(result)) => {
+                probing = false;
+                if dry || attempted || failed || popup_seen {
+                    return;
+                }
+                // the callback gets the script's value as JSON, so a string arrives quoted
+                match result.trim().trim_matches('"') {
+                    "login" => {
+                        deadline = Instant::now() + Duration::from_secs(30);
+                        show_main(&window, &mut main_shown, title, tr("Đăng nhập hoặc xác thực với Facebook để tiếp tục cuộc gọi", "Sign in or verify your Facebook account to continue"));
+                    }
+                    "pin" => {
+                        deadline = Instant::now() + Duration::from_secs(30);
+                        show_main(&window, &mut main_shown, title, tr("Nhập PIN trong Messenger. Russenger sẽ gọi sau khi khôi phục xong", "Enter your PIN in Messenger. Russenger will start the call after restoration"));
+                    }
+                    "blocked" => {
+                        deadline = Instant::now() + Duration::from_secs(30);
+                        if main_shown {
+                            show_main(&window, &mut main_shown, title, tr("Hoàn tất thông báo của Messenger để tiếp tục cuộc gọi", "Complete the Messenger prompt to continue"));
+                        }
+                    }
+                    "clicked" => {
+                        attempted = true;
+                        deadline = Instant::now() + Duration::from_secs(15);
+                        if main_shown {
+                            show_main(&window, &mut main_shown, title, tr("Đang chờ Messenger mở cửa sổ cuộc gọi…", "Waiting for Messenger to open the call window…"));
+                        }
+                    }
+                    _ => {}
                 }
             }
             Event::UserEvent(Tick::DebugRead) => {
@@ -315,4 +470,24 @@ pub(super) fn run() {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_only_numeric_thread_urls() {
+        assert_eq!(thread_id("https://www.facebook.com/messages/t/123/"), Some("123"));
+        assert_eq!(thread_id("https://www.facebook.com/messages/t/12a"), None);
+        assert_eq!(thread_id("https://evil.example/messages/t/123"), None);
+    }
+
+    #[test]
+    fn reads_the_account_from_cookies() {
+        assert_eq!(cookie_account("datr=x; c_user=42; xs=y"), Some("42"));
+        assert_eq!(cookie_account("c_user=../x; xs=y"), None);
+        assert!(has_session_cookie("c_user=42; xs=y"));
+        assert!(!has_session_cookie("c_user=42; xs="));
+    }
 }
