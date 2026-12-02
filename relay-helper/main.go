@@ -34,6 +34,7 @@ import (
 	neturl "net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -76,6 +77,9 @@ func dataDir() string {
 	return filepath.Join(dir, "Relay")
 }
 
+// clientLogLevel is the messagix client's log level (errors only unless RELAY_LOG_LEVEL is set).
+var clientLogLevel = zerolog.ErrorLevel
+
 func main() {
 	// Apply GC pressure during large syncs while respecting an operator-set budget.
 	if os.Getenv("GOMEMLIMIT") == "" {
@@ -84,6 +88,12 @@ func main() {
 	// the libraries log protocol rows (with message data) at warning level: keep errors only
 	zerolog.SetGlobalLevel(zerolog.ErrorLevel)
 	log = zerolog.New(zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: "15:04:05"}).Level(zerolog.WarnLevel).With().Timestamp().Logger()
+	// RELAY_LOG_LEVEL=debug turns on protocol logging for troubleshooting (it includes message data).
+	if level, err := zerolog.ParseLevel(os.Getenv("RELAY_LOG_LEVEL")); err == nil && os.Getenv("RELAY_LOG_LEVEL") != "" {
+		zerolog.SetGlobalLevel(level)
+		log = log.Level(level)
+		clientLogLevel = level
+	}
 
 	// Read commands from stdin in the background.
 	cmds := make(chan map[string]any, 16)
@@ -379,7 +389,7 @@ func connect(cookieStr string, activate func(string) bool) error {
 		return err
 	}
 	presented := c.GetUserID()
-	session := messagix.NewClient(c, log.Level(zerolog.ErrorLevel), &messagix.Config{})
+	session := messagix.NewClient(c, log.Level(clientLogLevel), &messagix.Config{})
 	verifyCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	user, tbl, err := session.LoadMessagesPage(verifyCtx)
 	cancel()
@@ -411,11 +421,17 @@ func connect(cookieStr string, activate func(string) bool) error {
 			emitConnectionError(fmt.Errorf("connection: %w", e.Err))
 			os.Exit(1)
 		case *table.LSTable:
+			if e := log.Debug(); e.Enabled() {
+				e.Strs("tables", nonEmptyTables(evt.(*table.LSTable))).Msg("live table")
+			}
 			if n := len(e.LSDeleteThenInsertThread) + len(e.LSUpdateOrInsertThread); n > 0 {
 				threadRowsSeen.Add(int64(n))
 			}
 			processTable(e, !threadBackfill.Load())
 			client.PostHandlePublishResponse(e)
+			if len(e.LSUpsertSequenceId) > 0 {
+				nudgeRecentInbox()
+			}
 		}
 	})
 
@@ -2448,6 +2464,19 @@ var recentInboxWake = make(chan struct{}, 1)
 
 // Socket events remain the primary feed. Periodically refetch the head of both
 // inbox transports to catch missed events; on reconnect also cover today's rows.
+// recentInboxNudge asks for one page of the inbox right away. Facebook often pushes only a
+// mailbox sequence bump (LSUpsertSequenceId) for new messages, without the message rows.
+var recentInboxNudge = make(chan struct{}, 1)
+
+func nudgeRecentInbox() {
+	select {
+	case recentInboxNudge <- struct{}{}:
+	default:
+	}
+}
+
+var lastRecentRefresh time.Time
+
 func watchRecentInbox() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
@@ -2456,9 +2485,16 @@ func watchRecentInbox() {
 		select {
 		case <-recentInboxWake:
 			pages = 12
+		case <-recentInboxNudge:
+			// a refresh can itself bump the sequence; keep nudges from looping
+			if wait := time.Until(lastRecentRefresh.Add(3 * time.Second)); wait > 0 {
+				time.Sleep(wait)
+			}
+			pages = 1
 		case <-ticker.C:
 			pages = 1
 		}
+		lastRecentRefresh = time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		refreshRecentInbox(ctx, pages)
 		cancel()
@@ -2485,6 +2521,9 @@ func refreshRecentInbox(ctx context.Context, pages int) {
 				SyncGroup:                  group,
 			}
 			if group == 1 {
+				// Parent 0 is the inbox. Parent -1 returns a stale list for sync group 1
+				// that never contains the chats that just changed.
+				task.ParentThreadKey = 0
 				task.Cursor = client.GetCursor(1)
 			}
 			tasks = append(tasks, task)
@@ -2579,4 +2618,16 @@ func loadMoreThreads(maxPages int) {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+}
+
+// nonEmptyTables names the LS tables that carry rows (troubleshooting only).
+func nonEmptyTables(tbl *table.LSTable) []string {
+	var names []string
+	v := reflect.ValueOf(tbl).Elem()
+	for i := 0; i < v.NumField(); i++ {
+		if f := v.Field(i); f.Kind() == reflect.Slice && f.Len() > 0 {
+			names = append(names, fmt.Sprintf("%s:%d", v.Type().Field(i).Name, f.Len()))
+		}
+	}
+	return names
 }

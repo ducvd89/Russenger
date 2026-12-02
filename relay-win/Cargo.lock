@@ -3290,7 +3290,7 @@ dependencies = [
 
 [[package]]
 name = "russenger"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "arboard",
  "block2 0.6.2",
