@@ -37,8 +37,7 @@ impl Backend {
         if std::env::var_os("RELAY_PLATFORM").is_none() {
             cmd.env("RELAY_PLATFORM", "facebook");
         }
-        #[cfg(target_os = "macos")]
-        cmd.env("RELAY_DATA_DIR", crate::vault::data_dir());
+        cmd.env("RELAY_DATA_DIR", crate::paths::helper_data_dir());
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::from(log));
         #[cfg(windows)]
         {
@@ -68,20 +67,24 @@ impl Backend {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    pub fn send(&mut self, cmd: Value) {
-        let _ = writeln!(self.stdin, "{}", cmd);
-        let _ = self.stdin.flush();
+    pub fn send(&mut self, cmd: Value) -> std::io::Result<()> {
+        writeln!(self.stdin, "{}", cmd)?;
+        self.stdin.flush()
     }
 
     /// Cookies are sent over stdin only, never via argv.
-    pub fn login(&mut self, cookies: &str) {
-        self.send(json!({"cmd": "login", "cookies": cookies}));
+    pub fn verify_session(&mut self, cookies: &str) -> std::io::Result<()> {
+        self.send(json!({"cmd": "verifySession", "cookies": cookies}))
+    }
+
+    pub fn activate_session(&mut self, account: &str) -> std::io::Result<()> {
+        self.send(json!({"cmd": "activateSession", "account": account}))
     }
     pub fn send_text(&mut self, thread: &str, text: &str, tag: &str) {
-        self.send(json!({"cmd": "send", "thread": thread, "text": text, "clientTag": tag}));
+        let _ = self.send(json!({"cmd": "send", "thread": thread, "text": text, "clientTag": tag}));
     }
     pub fn refresh_thread(&mut self, thread: &str, since_ts: i64) {
-        self.send(json!({"cmd": "refreshThread", "thread": thread, "sinceTs": since_ts}));
+        let _ = self.send(json!({"cmd": "refreshThread", "thread": thread, "sinceTs": since_ts}));
     }
 }
 

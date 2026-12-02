@@ -141,8 +141,6 @@ pub struct Store {
     pub presence: HashMap<String, bool>,
     /// (title, body) pairs produced by live incoming messages, drained by the UI for toasts
     pub notifications: Vec<(String, String, String)>,
-    /// client tags of messages that failed to send (drained by the UI)
-    pub failed_sends: Vec<String>,
     /// stickers seen in chats, newest first: (sticker id, picture address)
     pub stickers: Vec<(String, String)>,
     /// per thread: time up to which the other person has read our messages
@@ -153,7 +151,7 @@ pub struct Store {
     pub history_error: Option<String>,
     pub history_attempts: Option<i64>,
     pub history_busy: bool,
-    /// threads whose encrypted archive has no older messages left
+    /// Threads whose server history has no older messages left.
     pub history_done: std::collections::HashSet<String>,
     /// message id -> (kind, url or local path); media events can precede their message
     pub media: HashMap<String, (String, String)>,
@@ -460,9 +458,27 @@ impl Store {
         list
     }
 
-    pub fn load_cached_history(&mut self, thread: &str, after: f64, before: f64) -> usize {
+    pub fn release_inactive_history(&mut self, selected: Option<&str>) {
+        // Unconfirmed sends live only in memory. Confirmed rows can be paged back from SQLite.
+        if self.db.is_some() {
+            self.messages.retain(|thread, rows| selected == Some(thread.as_str()) || rows.iter().any(|m| m.pending));
+        }
+    }
+
+    pub fn oldest_loaded_message(&self, thread: &str) -> Option<&Message> {
+        self.messages.get(thread)?.iter().find(|message| !message.pending)
+    }
+
+    pub fn has_cached_earlier(&self, thread: &str) -> bool {
+        self.db.as_ref().is_some_and(|db| {
+            !db.load_messages_earlier(thread, self.oldest_loaded_message(thread), 1).is_empty()
+        })
+    }
+
+    pub fn load_cached_earlier(&mut self, thread: &str) -> usize {
+        let oldest = self.oldest_loaded_message(thread);
         let messages = self.db.as_ref()
-            .map(|db| db.load_messages_in_range(thread, after, before, 10_000))
+            .map(|db| db.load_messages_earlier(thread, oldest, PAGE))
             .unwrap_or_default();
         self.merge_cached_messages(thread, messages)
     }
@@ -560,14 +576,8 @@ impl Store {
             "exited" => self.exited = true,
             "error" => self.last_error = Some(s(ev, "msg")),
             "sendFailed" => {
-                // the message never left: drop its pending bubble and let the UI give the text back
-                let tag = s(ev, "clientTag");
-                let th = self.canonical_thread(&s(ev, "thread"));
                 self.last_error = Some(s(ev, "msg"));
-                if let Some(list) = self.messages.get_mut(&th) {
-                    list.retain(|m| m.id != tag);
-                }
-                self.failed_sends.push(tag);
+                self.remove_local_echo(&s(ev, "thread"), &s(ev, "clientTag"));
             }
             "contact" => {
                 let (id, name, avatar) = (s(ev, "id"), s(ev, "name"), s(ev, "avatar"));
@@ -593,7 +603,7 @@ impl Store {
             }
             "historyPage" => {
                 self.history_busy = false;
-                if !b(ev, "hasMore") {
+                if ev["older"].as_bool() != Some(false) && !b(ev, "hasMore") {
                     self.history_done.insert(self.canonical_thread(&s(ev, "thread")));
                 }
             }
@@ -964,10 +974,11 @@ impl Store {
                 }
             }
             "sent" => {
-                // E2EE send reconciliation: swap the local-echo tag for the real id
+                // Match by server ID so identical quick sends remain distinct.
                 let (tag, id) = (s(ev, "clientTag"), s(ev, "id"));
                 let th = self.canonical_thread(&s(ev, "thread"));
-                if let Some(list) = self.messages.get_mut(&th) {
+                let mut preview = None;
+                if let Some(list) = self.messages.get_mut(&th).filter(|_| !tag.is_empty() && !id.is_empty()) {
                     let real_exists = list.iter().any(|m| m.id == id);
                     if real_exists {
                         list.retain(|m| m.id != tag);
@@ -977,6 +988,12 @@ impl Store {
                         if let Some(db) = &self.db {
                             db.save_message(&th, m);
                         }
+                        preview = Some((m.sender.clone(), m.text.clone(), m.ts));
+                    }
+                }
+                if let Some((sender, text, ts)) = preview {
+                    if self.threads.get(&th).is_some_and(|t| ts >= t.last_activity) {
+                        self.bump_preview(&th, &sender, &text, ts);
                     }
                 }
             }
@@ -1068,22 +1085,29 @@ impl Store {
         }
     }
 
-    pub fn add_local_echo(&mut self, thread: &str, tag: &str, text: &str) {
+    pub fn add_local_echo(&mut self, thread: &str, tag: &str, text: &str, quote: Option<(&str, &str)>) {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as f64)
             .unwrap_or(0.0);
         self.ensure_loaded(thread);
-        let me = self.self_id.clone();
-        self.bump_preview(thread, &me, text, ts);
         self.messages.entry(thread.to_string()).or_default().push(Message {
             id: tag.to_string(),
             sender: self.self_id.clone(),
             text: text.to_string(),
             ts,
             pending: true,
+            reply_id: quote.map(|(id, _)| id.to_owned()),
+            reply_text: quote.map(|(_, text)| text.to_owned()),
             ..Default::default()
         });
+    }
+
+    pub fn remove_local_echo(&mut self, thread: &str, tag: &str) {
+        let thread = self.canonical_thread(thread);
+        if let Some(list) = self.messages.get_mut(&thread) {
+            list.retain(|message| !message.pending || message.id != tag);
+        }
     }
 
     pub fn display_name(&self, t: &Thread) -> String {
@@ -1136,6 +1160,44 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn trimming_history_keeps_the_active_chat_and_pending_sends() {
+        let mut store = Store::with_db(Some(Db::open_memory().unwrap()));
+        for thread in ["active", "closed", "sending"] {
+            store.ensure_loaded(thread);
+            store.apply(&json!({"type":"message","thread":thread,"id":thread,"sender":"9","text":"old","ts":100}));
+        }
+        store.add_local_echo("sending", "tag", "new", None);
+        store.release_inactive_history(Some("active"));
+        assert!(store.messages.contains_key("active"));
+        assert!(!store.messages.contains_key("closed"));
+        assert!(store.messages["sending"].iter().any(|m| m.pending));
+        store.ensure_loaded("closed");
+        assert_eq!(store.messages["closed"][0].text, "old");
+    }
+
+    #[test]
+    fn pending_replies_and_identical_sends_reconcile_by_id() {
+        for thread in ["123", "e:123"] {
+            let mut store = Store::with_db(Some(Db::open_memory().unwrap()));
+            store.self_id = "9".into();
+            store.add_local_echo(thread, "a", "OK", Some(("quoted", "Câu hỏi")));
+            store.add_local_echo(thread, "b", "OK", None);
+            assert_eq!(store.messages[thread][0].reply_text.as_deref(), Some("Câu hỏi"));
+            assert!(store.messages[thread].iter().all(|m| m.pending));
+            let ack = |tag, id| json!({"type":"sent","thread":thread,"clientTag":tag,"id":id});
+            let echo = |id| json!({"type":"message","thread":thread,"id":id,"sender":"9","text":"OK","ts":1700000000000_i64});
+            store.apply(&ack("b", "real-b"));
+            store.apply(&echo("real-b"));
+            store.apply(&echo("real-a"));
+            store.apply(&ack("a", "real-a"));
+            let rows = &store.messages[thread];
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|m| !m.pending && m.id.starts_with("real-")));
+            assert_eq!(store.db.as_ref().unwrap().load_messages(thread, PAGE).len(), 2);
+        }
+    }
 
     #[test]
     fn typing_tracks_each_sender_across_thread_aliases() {
@@ -1299,30 +1361,52 @@ mod tests {
     }
 
     #[test]
-    fn same_timestamp_pagination_and_multipart_delete() {
+    fn cached_history_crosses_gaps_and_pages_through_timestamp_ties() {
         let db = Db::open_memory().unwrap();
         let mut st = Store::with_db(Some(db));
-        st.self_id = "999".into();
-
-        for i in 0..5 {
+        let recent = chrono::Utc::now().timestamp_millis() as f64;
+        for i in 0..2 * PAGE + 2 {
             st.apply(&json!({
                 "type": "message",
-                "id": format!("m{i}"),
+                "id": format!("gallery#{i:04}"),
                 "thread": "t1",
                 "sender": "100",
-                "text": format!("msg {i}"),
-                "ts": 5000.0, // identical 1-second timestamp
-                "live": false
+                "ts": recent
             }));
         }
-        // Load only 2 newest, then paginate older from DB at boundary ts=5000.0
-        let initial = st.db.as_ref().unwrap().load_messages("t1", 2);
-        st.messages.insert("t1".into(), initial);
-        let added = st.load_cached_history("t1", 0.0, 5000.0);
-        assert_eq!(added, 3, "messages sharing boundary timestamp must not be skipped");
-        assert_eq!(st.messages["t1"].len(), 5);
+        st.apply(&json!({"type": "message", "id": "old", "thread": "t1", "ts": DAY_MS}));
+        st.apply(&json!({"type": "message", "id": "older", "thread": "t1", "ts": 0.0}));
+        st.apply(&json!({"type": "message", "id": "other-thread", "thread": "t2", "ts": 0.0}));
+        st.ensure_loaded("t1");
+        st.messages.get_mut("t1").unwrap().insert(0, Message {
+            id: "pending".into(),
+            pending: true,
+            ..Default::default()
+        });
+        st.apply(&json!({"type": "historyPage", "thread": "t1", "hasMore": false, "older": false}));
+        assert!(!st.history_done.contains("t1"));
+        st.apply(&json!({"type": "historyPage", "thread": "t1", "hasMore": false, "older": true}));
 
-        // Multi-part gallery message deletion removes all #k children
+        assert!(st.history_done.contains("t1"));
+        assert_eq!(st.oldest_loaded_message("t1").unwrap().id, format!("gallery#{:04}", PAGE + 2));
+        assert!(st.has_cached_earlier("t1"));
+        assert_eq!(st.load_cached_earlier("t1"), PAGE);
+        assert_eq!(st.oldest_loaded_message("t1").unwrap().id, "gallery#0002");
+        assert!(st.has_cached_earlier("t1"));
+        assert_eq!(st.load_cached_earlier("t1"), 4);
+        assert!(!st.has_cached_earlier("t1"));
+        assert_eq!(st.load_cached_earlier("t1"), 0);
+
+        let ids: Vec<_> = st.messages["t1"].iter().filter(|m| !m.pending).map(|m| m.id.clone()).collect();
+        let expected: Vec<_> = ["older".to_owned(), "old".to_owned()].into_iter()
+            .chain((0..2 * PAGE + 2).map(|i| format!("gallery#{i:04}"))).collect();
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn multipart_delete_removes_all_gallery_parts() {
+        let mut st = Store::with_db(Some(Db::open_memory().unwrap()));
+        st.ensure_loaded("t1");
         st.apply(&json!({"type": "message", "id": "gal", "thread": "t1", "sender": "100", "text": "📷 Photo", "ts": 6000.0}));
         st.apply(&json!({"type": "message", "id": "gal#1", "thread": "t1", "sender": "100", "text": "📷 Photo", "ts": 6000.001}));
         st.apply(&json!({"type": "delete", "id": "gal"}));

@@ -4,11 +4,13 @@
 // stable JSON-over-stdio API for the SwiftUI app:
 //
 //	stdin  (commands, one JSON object per line):
-//	  {"cmd":"login","cookies":"datr=…; c_user=…; xs=…"}
+//	  {"cmd":"verifySession","cookies":"datr=…; c_user=…; xs=…"}
+//	  {"cmd":"activateSession","account":"123"}
 //	  {"cmd":"send","thread":123,"text":"hello"}
 //
 //	stdout (events, one JSON object per line):
-//	  {"type":"ready","self":123}
+//	  {"type":"sessionVerified","account":"123"}
+//	  {"type":"ready","self":"123"}
 //	  {"type":"contact","id":1,"name":"…","firstName":"…","avatar":"…"}
 //	  {"type":"thread","id":1,"name":"…","snippet":"…","lastActivity":…,"unread":true}
 //	  {"type":"message","id":"…","thread":1,"sender":1,"text":"…","ts":…,"live":true}
@@ -32,6 +34,7 @@ import (
 	neturl "net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,6 +77,10 @@ func dataDir() string {
 }
 
 func main() {
+	// Apply GC pressure during large syncs while respecting an operator-set budget.
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(192 << 20)
+	}
 	// the libraries log protocol rows (with message data) at warning level: keep errors only
 	zerolog.SetGlobalLevel(zerolog.ErrorLevel)
 	log = zerolog.New(zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: "15:04:05"}).Level(zerolog.WarnLevel).With().Timestamp().Logger()
@@ -98,8 +105,10 @@ func main() {
 		os.Exit(0) // stdin closed → app quit
 	}()
 
-	// First command must be login (or a --cookies file arg for CLI testing).
+	// The app verifies the session before letting the helper use local account state.
+	// The login command and cookie file are also supported for CLI use.
 	var cookieStr string
+	var activate func(string) bool
 	if len(os.Args) > 1 {
 		if raw, err := os.ReadFile(os.Args[1]); err == nil {
 			cookieStr = strings.TrimSpace(string(raw))
@@ -107,12 +116,20 @@ func main() {
 	}
 	for cookieStr == "" {
 		m := <-cmds
-		if m["cmd"] == "login" {
+		switch m["cmd"] {
+		case "login":
 			cookieStr, _ = m["cookies"].(string)
+		case "verifySession":
+			cookieStr, _ = m["cookies"].(string)
+			activate = func(account string) bool {
+				emit(map[string]any{"type": "sessionVerified", "account": account})
+				m := <-cmds
+				return m["cmd"] == "activateSession" && m["account"] == account
+			}
 		}
 	}
 
-	if err := connect(cookieStr); err != nil {
+	if err := connect(cookieStr, activate); err != nil {
 		emitConnectionError(err)
 		log.Fatal().Err(err).Msg("connect failed")
 	}
@@ -216,20 +233,20 @@ func main() {
 				go editMessage(thread, id, text)
 			}
 		case "markReadServer":
+			requestID := toInt64(m["requestId"])
 			thread, _ := m["thread"].(string)
-			id, _ := m["id"].(string)
-			sender, _ := m["sender"].(string)
 			ts := toInt64(m["ts"])
-			var ids []string
-			if arr, ok := m["ids"].([]any); ok {
-				for _, v := range arr {
-					if s, ok := v.(string); ok && s != "" {
-						ids = append(ids, s)
-					}
-				}
-			}
+			messages, _ := m["messages"].([]any)
 			if thread != "" {
-				go markReadServer(thread, id, ids, sender, ts)
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancel()
+					err := markReadServer(ctx, thread, readReceiptIDs(messages), ts)
+					if err != nil {
+						log.Debug().Err(err).Str("thread", thread).Msg("mark read failed")
+					}
+					emit(map[string]any{"type": "readResult", "requestId": requestID, "thread": thread, "ok": err == nil})
+				}()
 			}
 		case "mute":
 			thread, _ := m["thread"].(string)
@@ -314,34 +331,80 @@ func emitConnectionError(err error) {
 	emit(map[string]any{"type": "error", "msg": err.Error()})
 }
 
-func connect(cookieStr string) error {
+func parseSessionCookies(cookieStr string, platform types.Platform) (*cookies.Cookies, error) {
+	c := &cookies.Cookies{Platform: platform}
+	vals := map[cookies.MetaCookieName]string{}
+	for _, part := range strings.Split(cookieStr, ";") {
+		name, value, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok {
+			continue
+		}
+		key := cookies.MetaCookieName(name)
+		if _, duplicate := vals[key]; duplicate && (key == cookies.FBCookieCUser || key == cookies.FBCookieXS) {
+			return nil, fmt.Errorf("%w: duplicate session cookie", httpclient.ErrTokenInvalidated)
+		}
+		vals[key] = value
+	}
+	c.UpdateValues(vals)
+	account, err := strconv.ParseInt(vals[cookies.FBCookieCUser], 10, 64)
+	if !c.IsLoggedIn() || err != nil || account <= 0 {
+		return nil, fmt.Errorf("%w: missing or invalid session cookies", httpclient.ErrTokenInvalidated)
+	}
+	return c, nil
+}
+
+func authenticatedAccount(user types.UserInfo, presented, current int64) (int64, error) {
+	viewer, ok := user.(*types.CurrentUserInitialData)
+	if !ok || viewer == nil {
+		return 0, fmt.Errorf("%w: Facebook identity did not match the session", httpclient.ErrTokenInvalidated)
+	}
+	account, accountErr := strconv.ParseInt(viewer.AccountID, 10, 64)
+	profile, profileErr := strconv.ParseInt(viewer.UserID, 10, 64)
+	// The web socket uses USER_ID, while the local account and E2EE device both
+	// use the Facebook account ID. A different active profile needs its own store.
+	if accountErr != nil || profileErr != nil || account <= 0 || profile != account || account != presented || account != current {
+		return 0, fmt.Errorf("%w: Facebook identity did not match the session", httpclient.ErrTokenInvalidated)
+	}
+	return account, nil
+}
+
+func connect(cookieStr string, activate func(string) bool) error {
 	// RELAY_PLATFORM=facebook targets facebook.com (messenger.com was retired in 2026).
 	platform := types.Messenger
 	if strings.EqualFold(os.Getenv("RELAY_PLATFORM"), "facebook") {
 		platform = types.Facebook
 	}
-	c := &cookies.Cookies{Platform: platform}
-	vals := map[cookies.MetaCookieName]string{}
-	for _, part := range strings.Split(cookieStr, ";") {
-		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
-		if len(kv) == 2 {
-			vals[cookies.MetaCookieName(kv[0])] = kv[1]
-		}
+	c, err := parseSessionCookies(cookieStr, platform)
+	if err != nil {
+		return err
 	}
-	c.UpdateValues(vals)
-	log.Info().Int64("user", c.GetUserID()).Bool("loggedin", c.IsLoggedIn()).Msg("cookies")
-
-	// No valid session → tell the app to show the in-app login.
+	presented := c.GetUserID()
+	session := messagix.NewClient(c, log.Level(zerolog.ErrorLevel), &messagix.Config{})
+	verifyCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	user, tbl, err := session.LoadMessagesPage(verifyCtx)
+	cancel()
+	if err != nil {
+		return err
+	}
 	if !c.IsLoggedIn() {
-		emit(map[string]any{"type": "needLogin"})
-		return errors.New("not logged in: no valid session cookies")
+		return httpclient.ErrTokenInvalidated
+	}
+	account, err := authenticatedAccount(user, presented, c.GetUserID())
+	if err != nil {
+		return err
+	}
+	selfFBID = fmtID(account)
+	// The app acknowledges only after binding its database and clearing any old
+	// device files. Until then, emit no account data and keep this client in memory.
+	if activate != nil && !activate(selfFBID) {
+		return errors.New("session activation was not authorized")
 	}
 
-	client = messagix.NewClient(c, log.Level(zerolog.ErrorLevel), &messagix.Config{})
+	client = session
 	client.SetEventHandler(func(ctx context.Context, evt any) {
 		switch e := evt.(type) {
 		case *messagix.ConnectedEvent, *messagix.ReconnectedEvent:
-			emit(map[string]any{"type": "ready", "self": fmtID(c.GetUserID())})
+			emit(map[string]any{"type": "ready", "self": selfFBID})
 		case *messagix.TransientDisconnectEvent:
 			log.Warn().Err(e.Err).Msg("meta socket disconnected")
 		case *messagix.PermanentErrorEvent:
@@ -357,11 +420,6 @@ func connect(cookieStr string) error {
 	})
 
 	ctx := context.Background()
-	user, tbl, err := client.LoadMessagesPage(ctx)
-	if err != nil {
-		return err
-	}
-	selfFBID = fmtID(c.GetUserID())
 	emit(map[string]any{"type": "self", "id": selfFBID, "name": user.GetName()})
 	if tbl != nil {
 		processTable(tbl, false)
@@ -376,7 +434,7 @@ func connect(cookieStr string) error {
 
 	// Connect the encrypted (E2EE / WhatsApp-protocol) channel for personal chats.
 	go func() {
-		if err := setupE2EE(context.Background(), c.GetUserID()); err != nil {
+		if err := setupE2EE(context.Background(), account); err != nil {
 			log.Warn().Err(err).Msg("E2EE setup failed")
 			emit(map[string]any{"type": "error", "msg": "E2EE: " + err.Error()})
 		}
@@ -571,12 +629,16 @@ func waitForRangeUpdate(tid int64, prevGen uint64, timeout time.Duration) {
 	}
 }
 
-func runTasks(ctx context.Context, tasks ...socket.Task) (*table.LSTable, error) {
+func executeTasks(ctx context.Context, tasks ...socket.Task) (*table.LSTable, error) {
 	if client == nil {
 		return nil, fmt.Errorf("not connected")
 	}
 	_ = client.WaitUntilCanSendMessages(ctx, 15*time.Second)
-	tbl, err := client.ExecuteTasks(ctx, tasks...)
+	return client.ExecuteTasks(ctx, tasks...)
+}
+
+func runTasks(ctx context.Context, tasks ...socket.Task) (*table.LSTable, error) {
+	tbl, err := executeTasks(ctx, tasks...)
 	if err == nil && tbl != nil {
 		processTable(tbl, false)
 		client.PostHandlePublishResponse(tbl)
@@ -1295,6 +1357,7 @@ func processTable(tbl *table.LSTable, live bool) {
 		}
 	}
 	for _, replacement := range tbl.LSReplaceOptimsiticMessage {
+		confirmTextSend(replacement.OfflineThreadingId, replacement.MessageId)
 		attachSentSticker(replacement.OfflineThreadingId, replacement.MessageId, "")
 	}
 
@@ -1302,6 +1365,7 @@ func processTable(tbl *table.LSTable, live bool) {
 		if id == "" {
 			return
 		}
+		confirmTextSend(otid, id)
 		sentStickerID := attachSentSticker(otid, id, emitThreadID(thread))
 		if stickerID == 0 {
 			stickerID = sentStickerID
@@ -1702,85 +1766,86 @@ func createGroup(name string, idsAny any) {
 	}
 }
 
+func readReceiptIDs(messages []any) map[string][]string {
+	bySender := make(map[string][]string)
+	for _, message := range messages {
+		if pair, ok := message.([]any); ok && len(pair) == 2 {
+			id, _ := pair[0].(string)
+			sender, _ := pair[1].(string)
+			if id != "" {
+				bySender[sender] = append(bySender[sender], id)
+			}
+		}
+	}
+	return bySender
+}
+
 // markReadServer synchronizes the read state with Meta's servers on BOTH WhatsApp E2EE
 // (for "Seen" receipts on companion devices) and Lightspeed (SyncGroup 95 / 1 / 104,
 // which drives LastReadWatermarkTimestampMs when the app restarts).
-func markReadServer(threadStr, msgID string, msgIDs []string, sender string, tsMs int64) {
-	wm := getThreadWatermark(threadStr)
-	if wm.lastActivity > tsMs {
-		tsMs = wm.lastActivity
-	}
+func markReadServer(ctx context.Context, threadStr string, bySender map[string][]string, tsMs int64) error {
 	if tsMs <= 0 {
-		tsMs = time.Now().UnixMilli()
+		return fmt.Errorf("missing read watermark")
 	}
-	// WhatsApp message timestamps have 1-second resolution (000ms), whereas Lightspeed's
-	// LastActivityTimestampMs has millisecond precision; add 999ms so the watermark is >= activity.
-	if tsMs%1000 == 0 {
-		tsMs += 999
-	}
-	noteThreadWatermark(threadStr, tsMs, 0)
 
 	if strings.HasPrefix(threadStr, "e:") {
 		raw := strings.TrimPrefix(threadStr, "e:")
-		allIDs := make([]string, 0, len(msgIDs)+1)
-		seen := map[string]bool{}
-		for _, id := range msgIDs {
-			if id != "" && !seen[id] {
-				seen[id] = true
-				allIDs = append(allIDs, id)
+		jid := toInt64(raw)
+		if jid == 0 {
+			return fmt.Errorf("invalid encrypted thread ID")
+		}
+		if tsMs%1000 == 0 {
+			// WhatsApp message timestamps have one-second resolution.
+			tsMs += 999
+		}
+		for sender, ids := range bySender {
+			if cleanIDs := cleanMessageIDs(ids); len(cleanIDs) > 0 {
+				if err := markE2EERead(ctx, raw, cleanIDs, sender, tsMs); err != nil {
+					return err
+				}
 			}
-		}
-		if msgID != "" && !seen[msgID] {
-			allIDs = append(allIDs, msgID)
-		}
-		if len(allIDs) > 0 {
-			markE2EERead(raw, allIDs, sender, tsMs)
 		}
 
 		// Also update Lightspeed's thread read watermark (SyncGroup 95 hybrid row, JID row,
 		// and any linked pre-cutover open thread in SyncGroup 1) so restarting the app
 		// won't reload an old LastReadWatermarkTimestampMs < LastActivityTimestampMs!
-		jid := toInt64(raw)
-		if jid != 0 && client != nil {
-			var tasks []socket.Task
-			added := map[[2]int64]bool{}
-			addMark := func(tk, sg int64) {
-				if tk == 0 || sg == 0 {
-					return
-				}
-				k := [2]int64{tk, sg}
-				if !added[k] {
-					added[k] = true
-					tasks = append(tasks, &socket.ThreadMarkReadTask{
-						ThreadId:            tk,
-						LastReadWatermarkTs: tsMs,
-						SyncGroup:           sg,
-					})
-				}
+		var tasks []socket.Task
+		added := map[[2]int64]bool{}
+		addMark := func(tk, sg int64) {
+			if tk == 0 || sg == 0 {
+				return
 			}
-			if fbKey := getHybridFBKey(jid); fbKey != 0 {
-				addMark(fbKey, 95)
-			}
-			sg := syncGroupFor(jid)
-			addMark(jid, sg)
-			if sg != 95 {
-				addMark(jid, 95)
-			}
-			if openID := getOpenThreadForE2EE(jid); openID != 0 {
-				addMark(openID, 1)
-			}
-			if len(tasks) > 0 {
-				if _, err := runTasks(context.Background(), tasks...); err != nil {
-					log.Debug().Err(err).Str("thread", threadStr).Msg("E2EE LS mark read failed")
-				}
+			k := [2]int64{tk, sg}
+			if !added[k] {
+				added[k] = true
+				tasks = append(tasks, &socket.ThreadMarkReadTask{
+					ThreadId:            tk,
+					LastReadWatermarkTs: tsMs,
+					SyncGroup:           sg,
+				})
 			}
 		}
-		return
+		if fbKey := getHybridFBKey(jid); fbKey != 0 {
+			addMark(fbKey, 95)
+		}
+		sg := syncGroupFor(jid)
+		addMark(jid, sg)
+		if sg != 95 {
+			addMark(jid, 95)
+		}
+		if openID := getOpenThreadForE2EE(jid); openID != 0 {
+			addMark(openID, 1)
+		}
+		if err := runReadTasks(ctx, tasks...); err != nil {
+			return err
+		}
+		noteThreadWatermark(threadStr, tsMs, 0)
+		return nil
 	}
 
 	tid, err := strconv.ParseInt(threadStr, 10, 64)
 	if err != nil || tid == 0 {
-		return
+		return fmt.Errorf("invalid thread ID")
 	}
 	sg := syncGroupFor(tid)
 	task := &socket.ThreadMarkReadTask{
@@ -1788,9 +1853,27 @@ func markReadServer(threadStr, msgID string, msgIDs []string, sender string, tsM
 		LastReadWatermarkTs: tsMs,
 		SyncGroup:           sg,
 	}
-	if _, err := runTasks(context.Background(), task); err != nil {
-		log.Debug().Err(err).Str("thread", threadStr).Msg("mark read failed")
+	if err := runReadTasks(ctx, task); err != nil {
+		return err
 	}
+	noteThreadWatermark(threadStr, tsMs, 0)
+	return nil
+}
+
+func runReadTasks(ctx context.Context, tasks ...socket.Task) error {
+	tbl, err := executeTasks(ctx, tasks...)
+	if err != nil {
+		return err
+	}
+	if tbl == nil {
+		return errors.New("missing read task response")
+	}
+	if len(tbl.LSHandleFailedTask) > 0 {
+		return fmt.Errorf("read task rejected: %s", tbl.LSHandleFailedTask[0].Message)
+	}
+	processTable(tbl, false)
+	client.PostHandlePublishResponse(tbl)
+	return nil
 }
 
 type mentionSpan struct {
@@ -1826,13 +1909,30 @@ func parseMentionSpans(v any) []mentionSpan {
 	return out
 }
 
+type outgoingText struct {
+	thread, tag string
+}
+
+var outgoingTexts sync.Map // Offline threading ID -> local send, until the server supplies its message ID.
+
+func confirmTextSend(otid, id string) {
+	if otid == "" || id == "" || id == otid {
+		return
+	}
+	if value, ok := outgoingTexts.LoadAndDelete(otid); ok {
+		send := value.(outgoingText)
+		emit(map[string]any{"type": "sent", "thread": send.thread, "clientTag": send.tag, "id": id})
+	}
+}
+
 func sendMessage(threadStr, text, replyID, replySender, clientTag string, mentions []mentionSpan) {
 	if strings.HasPrefix(threadStr, "e:") {
 		sendE2EE(strings.TrimPrefix(threadStr, "e:"), text, replyID, replySender, clientTag, mentions)
 		return
 	}
 	tid, err := strconv.ParseInt(threadStr, 10, 64)
-	if err != nil {
+	if err != nil || tid == 0 {
+		emit(map[string]any{"type": "sendFailed", "thread": threadStr, "clientTag": clientTag, "msg": "invalid destination"})
 		return
 	}
 	otid := methods.GenerateEpochID()
@@ -1872,9 +1972,18 @@ func sendMessage(threadStr, text, replyID, replySender, clientTag string, mentio
 	if replyID != "" {
 		task.ReplyMetaData = &socket.ReplyMetaData{ReplyMessageId: replyID, ReplySourceType: 1, ReplyType: 0}
 	}
-	tbl, err := runTasks(context.Background(), task)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	if clientTag != "" {
+		outgoingTexts.Store(otidStr, outgoingText{threadStr, clientTag})
+	}
+	tbl, err := runTasks(ctx, task)
+	if err == nil && tbl == nil {
+		err = errors.New("missing send task response")
+	}
 	if err != nil {
 		log.Warn().Err(err).Msg("send failed")
+		outgoingTexts.Delete(otidStr)
 		emit(map[string]any{"type": "sendFailed", "thread": threadStr, "clientTag": clientTag, "msg": "send failed: " + err.Error()})
 		return
 	}
@@ -1885,19 +1994,31 @@ func sendMessage(threadStr, text, replyID, replySender, clientTag string, mentio
 				if msg == "" {
 					msg = "server rejected message"
 				}
+				outgoingTexts.Delete(otidStr)
 				emit(map[string]any{"type": "sendFailed", "thread": threadStr, "clientTag": clientTag, "msg": msg})
 				return
 			}
 		}
 		for _, f := range tbl.LSHandleFailedTask {
-			if f.OTID == otidStr {
+			if f.OTID == "" || f.OTID == otidStr {
 				msg := f.Message
 				if msg == "" {
 					msg = "task failed on server"
 				}
+				outgoingTexts.Delete(otidStr)
 				emit(map[string]any{"type": "sendFailed", "thread": threadStr, "clientTag": clientTag, "msg": msg})
 				return
 			}
+		}
+	}
+	if clientTag != "" {
+		// Some successful task responses precede the socket row with the real ID.
+		if _, waiting := outgoingTexts.Load(otidStr); waiting {
+			time.AfterFunc(2*time.Minute, func() {
+				if _, waiting := outgoingTexts.LoadAndDelete(otidStr); waiting {
+					emit(map[string]any{"type": "sendFailed", "thread": threadStr, "clientTag": clientTag, "msg": "Delivery unconfirmed. Check the conversation before resending."})
+				}
+			})
 		}
 	}
 }
@@ -1998,14 +2119,20 @@ func refreshThread(threadStr string, sinceTs int64) {
 
 func syncOpenHistory(thread, beforeID string, beforeTs int64, older bool) {
 	result := map[string]any{"type": "openHistorySync", "thread": thread, "older": older}
-	tid := toInt64(thread)
+	tid := toInt64(strings.TrimPrefix(thread, "e:"))
 	if tid <= 0 || client == nil {
 		result["state"] = "error"
 		emit(result)
 		return
 	}
 
-	mu := threadRefreshLock(thread)
+	if strings.HasPrefix(thread, "e:") {
+		markE2EEKey(tid)
+		if openID := getOpenThreadForE2EE(tid); openID != 0 {
+			tid = openID
+		}
+	}
+	mu := threadRefreshLock(fmtID(tid))
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -2035,7 +2162,7 @@ func syncOpenHistory(thread, beforeID string, beforeTs int64, older bool) {
 		state = "unavailable"
 	}
 	result["state"] = state
-	if !complete && !older && cursor != nil && cursor.MinMessageId != "" && cursor.MinTimestampMs > cutoff {
+	if cursor != nil && cursor.MinMessageId != "" && (older || (!complete && cursor.MinTimestampMs > cutoff)) {
 		result["beforeId"] = cursor.MinMessageId
 		result["beforeTs"] = cursor.MinTimestampMs
 	}
@@ -2069,7 +2196,7 @@ func fetchOpenHistory(tid, cutoff int64, maxPages int, before *table.LSInsertNew
 		}
 		pages++
 		if cutoff > 0 && rangePage.MinTimestampMs <= cutoff {
-			return pages, true, false, nil, nil
+			return pages, true, false, rangePage, nil
 		}
 		before = rangePage
 	}

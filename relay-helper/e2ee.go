@@ -68,6 +68,10 @@ func setupE2EE(ctx context.Context, fbid int64) error {
 		return err
 	}
 	isNew := device.ID == nil
+	if !isNew && device.ID.User != fmtID(fbid) {
+		_ = container.Close()
+		return errors.New("saved encrypted device belongs to a different Facebook account")
+	}
 	if suggested := client.MessengerLite.GetSuggestedDeviceID(); suggested != uuid.Nil {
 		device.FacebookUUID = suggested
 	}
@@ -126,8 +130,8 @@ func setupE2EE(ctx context.Context, fbid int64) error {
 		case *events.Connected:
 			e2eeReady.Store(true)
 			log.Info().Msg("E2EE socket connected")
+			emit(map[string]any{"type": "e2eeConnected"})
 			_ = e2eeClient.SendPresence(context.Background(), types.PresenceAvailable)
-			go flushPendingE2EEReads()
 		case *events.Disconnected:
 			e2eeReady.Store(false)
 			log.Warn().Msg("E2EE socket disconnected (auto-reconnecting)")
@@ -202,12 +206,19 @@ func reloadE2EE() {
 		return
 	}
 	lastE2EEReload = time.Now()
-	if _, _, err := client.LoadMessagesPage(context.Background()); err != nil {
+	user, _, err := client.LoadMessagesPage(context.Background())
+	if err != nil {
 		if errors.Is(err, httpclient.ErrTokenInvalidated) {
 			emitConnectionError(err)
 		}
 		log.Warn().Err(err).Msg("session reload failed")
 		return
+	}
+	session := client.GetCookies()
+	id, _ := strconv.ParseInt(selfFBID, 10, 64)
+	if _, err := authenticatedAccount(user, id, session.GetUserID()); err != nil || !session.IsLoggedIn() {
+		emitConnectionError(httpclient.ErrTokenInvalidated)
+		os.Exit(1)
 	}
 	if e2eeClient != nil {
 		e2eeClient.Disconnect()
@@ -365,18 +376,6 @@ func handleReceipt(e *events.Receipt) {
 	}
 }
 
-type pendingE2EERead struct {
-	fbid   string
-	msgIDs []string
-	sender string
-	tsMs   int64
-}
-
-var (
-	pendingReadsMu sync.Mutex
-	pendingReads   []pendingE2EERead
-)
-
 func stripPartSuffix(id string) string {
 	if i := strings.IndexByte(id, '#'); i > 0 {
 		return id[:i]
@@ -397,13 +396,9 @@ func cleanMessageIDs(ids []string) []string {
 	return out
 }
 
-func doMarkE2EERead(fbid string, msgIDs []string, sender string, tsMs int64) bool {
+func markE2EERead(ctx context.Context, fbid string, msgIDs []string, sender string, tsMs int64) error {
 	if e2eeClient == nil || !e2eeReady.Load() {
-		return false
-	}
-	cleanIDs := cleanMessageIDs(msgIDs)
-	if len(cleanIDs) == 0 {
-		return true
+		return errors.New("encrypted messaging is disconnected")
 	}
 	chat := e2eeChatJID(fbid)
 	// Per WhatsApp multi-device protocol (and mautrix-meta handlematrix.go:597),
@@ -417,53 +412,7 @@ func doMarkE2EERead(fbid string, msgIDs []string, sender string, tsMs int64) boo
 	if tsMs <= 0 {
 		t = time.Now()
 	}
-	if err := e2eeClient.MarkRead(context.Background(), cleanIDs, t, chat, snd); err != nil {
-		log.Debug().Err(err).Str("chat", fbid).Msg("E2EE mark read failed")
-		return false
-	}
-	return true
-}
-
-func markE2EERead(fbid string, msgIDs []string, sender string, tsMs int64) {
-	cleanIDs := cleanMessageIDs(msgIDs)
-	if fbid == "" || len(cleanIDs) == 0 {
-		return
-	}
-	if doMarkE2EERead(fbid, cleanIDs, sender, tsMs) {
-		return
-	}
-	pendingReadsMu.Lock()
-	defer pendingReadsMu.Unlock()
-	for i := range pendingReads {
-		if pendingReads[i].fbid == fbid {
-			pendingReads[i].msgIDs = cleanMessageIDs(append(pendingReads[i].msgIDs, cleanIDs...))
-			if sender != "" {
-				pendingReads[i].sender = sender
-			}
-			if tsMs > pendingReads[i].tsMs {
-				pendingReads[i].tsMs = tsMs
-			}
-			return
-		}
-	}
-	if len(pendingReads) >= 64 {
-		pendingReads = pendingReads[1:]
-	}
-	pendingReads = append(pendingReads, pendingE2EERead{
-		fbid: fbid, msgIDs: cleanIDs, sender: sender, tsMs: tsMs,
-	})
-}
-
-func flushPendingE2EEReads() {
-	pendingReadsMu.Lock()
-	batch := pendingReads
-	pendingReads = nil
-	pendingReadsMu.Unlock()
-	for _, pr := range batch {
-		if !doMarkE2EERead(pr.fbid, pr.msgIDs, pr.sender, pr.tsMs) {
-			markE2EERead(pr.fbid, pr.msgIDs, pr.sender, pr.tsMs)
-		}
-	}
+	return e2eeClient.MarkRead(ctx, msgIDs, t, chat, snd)
 }
 
 func nextE2EEExtra() whatsmeow.SendRequestExtra {
@@ -556,7 +505,10 @@ func sendE2EE(fbid, text, replyID, replySender, clientTag string, mentions []men
 			},
 		}
 	}
-	resp, err := e2eeClient.SendFBMessage(context.Background(), jid, msg, meta, nextE2EEExtra())
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	extra := nextE2EEExtra()
+	resp, err := e2eeClient.SendFBMessage(ctx, jid, msg, meta, extra)
 	if err != nil {
 		log.Warn().Err(err).Msg("E2EE send failed")
 		emit(map[string]any{"type": "sendFailed", "thread": "e:" + fbid, "clientTag": clientTag, "msg": "E2EE send: " + err.Error()})
@@ -567,8 +519,8 @@ func sendE2EE(fbid, text, replyID, replySender, clientTag string, mentions []men
 		tsMs = time.Now().UnixMilli()
 	}
 	noteThreadWatermark("e:"+fbid, tsMs+999, tsMs)
-	if clientTag != "" && resp.ID != "" {
-		emit(map[string]any{"type": "sent", "clientTag": clientTag, "id": resp.ID, "thread": "e:" + fbid})
+	if clientTag != "" {
+		emit(map[string]any{"type": "sent", "clientTag": clientTag, "id": firstNonEmpty(resp.ID, extra.ID), "thread": "e:" + fbid})
 	}
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "russenger"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 default-run = "russenger"
@@ -26,6 +26,7 @@ path = "src/bin/call.rs"
 winresource = "0.1"
 
 [dependencies]
+tempfile = "3"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu"] }
 egui_extras = { version = "0.31", features = ["image", "http", "file", "gif", "webp"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }

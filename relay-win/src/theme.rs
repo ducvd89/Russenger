@@ -118,9 +118,9 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     v.selection.bg_fill = p.accent;
     v.hyperlink_color = p.link;
     v.window_corner_radius = egui::CornerRadius::same(12);
-    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, p.separator);
-    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, p.text);
-    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, p.text);
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.separator);
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
     v.widgets.inactive.weak_bg_fill = p.input;
     v.widgets.hovered.weak_bg_fill = p.row_hover;
     v.widgets.inactive.corner_radius = egui::CornerRadius::same(4);

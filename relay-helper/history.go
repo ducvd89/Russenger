@@ -5,7 +5,7 @@ package main
 // mautrix-meta's connector/history*.go and login_history.go.
 //
 // Commands:  historyStatus | restoreHistory {pin} | loadEncryptedHistory {thread, before}
-// Events:    historyStatus {state, error?, attemptsRemaining?} | historyPage {thread, before, hasMore, count}
+// Events:    historyStatus {state, error?, attemptsRemaining?} | historyPage {thread, before, hasMore, count, older}
 
 import (
 	"context"
@@ -361,24 +361,29 @@ func fetchEncryptedHistoryPage(thread string, before int64, countLimit int, emit
 	hasMore = page.Range.HasMoreBefore != nil && *page.Range.HasMoreBefore
 	nextBefore = page.Range.Before
 	if emitPageEvent {
-		emitEncryptedHistoryPage(thread, nextBefore, hasMore, count)
+		emitEncryptedHistoryPage(thread, nextBefore, hasMore, count, false)
 	}
 	return nextBefore, hasMore, count
 }
 
-func emitEncryptedHistoryPage(thread string, before int64, hasMore bool, count int) {
+func emitEncryptedHistoryPage(thread string, before int64, hasMore bool, count int, older bool) {
 	if !hasMore && getOpenThreadForE2EE(toInt64(strings.TrimPrefix(thread, "e:"))) != 0 {
 		// The older plaintext segment lives on a separate Lightspeed thread.
 		go loadEarlier(thread, "", before, false)
 	}
-	emit(map[string]any{"type": "historyPage", "thread": thread, "before": before, "hasMore": hasMore, "count": count})
+	emit(map[string]any{"type": "historyPage", "thread": thread, "before": before, "hasMore": hasMore, "count": count, "older": older})
 }
 
 // A user-facing history request walks up to three days. Attachment repairs
 // continue to use a single page around their requested timestamp.
 func loadEncryptedHistory(thread string, before int64, window bool) {
-	if !window || !hasHistoryDevice() {
+	if !window {
 		fetchEncryptedHistoryPage(thread, before, 50, true)
+		return
+	}
+	if !hasHistoryDevice() {
+		emitHistoryStatus("needPIN", "", nil)
+		emitEncryptedHistoryPage(thread, before, true, 0, true)
 		return
 	}
 	mu := threadRefreshLock(thread)
@@ -403,7 +408,7 @@ func loadEncryptedHistory(thread string, before int64, window bool) {
 			break
 		}
 	}
-	emitEncryptedHistoryPage(thread, before, hasMore, total)
+	emitEncryptedHistoryPage(thread, before, hasMore, total, true)
 }
 
 // refreshEncryptedHistory fetches the newest page(s) of Secure Storage when opening an

@@ -183,20 +183,34 @@ fn main() -> eframe::Result {
             .with_icon(window_icon()),
         ..Default::default()
     };
-    // While the window is dragged Windows sends a move event for every step and egui redraws for
-    // each one; with vsync on, every redraw then waits for the display, which makes dragging feel
-    // sluggish. Present without waiting, and keep at most one frame queued.
     // A chat client does not need the discrete GPU: prefer the integrated one (saves power, and
     // avoids waking the dGPU). Falls back to whatever exists when there is only one adapter.
+    // Also allow the adapter's full 2D texture dimension so tall screenshots do not fail upload,
+    // and use VSync presentation to prevent swapchain tearing and partial-frame flicker.
     options.wgpu_options.wgpu_setup = match options.wgpu_options.wgpu_setup {
         eframe::egui_wgpu::WgpuSetup::CreateNew(mut c) => {
             c.power_preference = eframe::wgpu::PowerPreference::LowPower;
+            c.device_descriptor = Arc::new(|adapter| {
+                let base_limits = if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
+                    eframe::wgpu::Limits::downlevel_webgl2_defaults()
+                } else {
+                    eframe::wgpu::Limits::default()
+                };
+                eframe::wgpu::DeviceDescriptor {
+                    label: Some("egui wgpu device"),
+                    required_features: eframe::wgpu::Features::default(),
+                    required_limits: eframe::wgpu::Limits {
+                        max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d,
+                        ..base_limits
+                    },
+                    memory_hints: eframe::wgpu::MemoryHints::default(),
+                }
+            });
             eframe::egui_wgpu::WgpuSetup::CreateNew(c)
         }
         other => other,
     };
-    options.wgpu_options.present_mode = eframe::wgpu::PresentMode::AutoNoVsync;
-    options.wgpu_options.desired_maximum_frame_latency = Some(1);
+    options.wgpu_options.present_mode = eframe::wgpu::PresentMode::AutoVsync;
     eframe::run_native(
         "Russenger",
         options,

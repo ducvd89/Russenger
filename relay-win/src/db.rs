@@ -1,7 +1,7 @@
 //! SQLite persistence. The helper keeps no history and E2EE messages are
 //! delivered only once, so everything the UI sees is written here.
 use crate::model::{Message, Thread};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 
 pub struct Db {
@@ -32,7 +32,8 @@ impl Db {
              CREATE TABLE IF NOT EXISTS messages(
                id TEXT PRIMARY KEY, thread TEXT NOT NULL, sender TEXT, text TEXT, ts REAL,
                system INTEGER, reply_text TEXT, media_kind TEXT, media_ref TEXT, reply_id TEXT, reply_ts REAL);
-             CREATE INDEX IF NOT EXISTS msg_thread ON messages(thread, ts);
+             CREATE INDEX IF NOT EXISTS msg_thread_history ON messages(thread, ts, id);
+             DROP INDEX IF EXISTS msg_thread;
              CREATE TABLE IF NOT EXISTS threads(
                id TEXT PRIMARY KEY, name TEXT, snippet TEXT, picture TEXT, last_activity REAL,
                unread INTEGER, muted INTEGER, contact TEXT);
@@ -98,6 +99,28 @@ impl Db {
     }
     pub fn set_setting(&self, key: &str, value: &str) {
         let _ = self.conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)", params![key, value]);
+    }
+
+    pub fn account(&self) -> rusqlite::Result<Option<String>> {
+        self.conn.query_row("SELECT value FROM settings WHERE key='account'", [], |row| row.get(0)).optional()
+    }
+
+    pub fn set_account(&self, account: &str) -> rusqlite::Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('account',?1)", [account])?;
+        Ok(())
+    }
+
+    pub fn has_account_data(&self) -> rusqlite::Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads UNION ALL SELECT 1 FROM messages
+                UNION ALL SELECT 1 FROM contacts UNION ALL SELECT 1 FROM communities
+                UNION ALL SELECT 1 FROM media UNION ALL SELECT 1 FROM links
+                UNION ALL SELECT 1 FROM stickers UNION ALL SELECT 1 FROM reactions
+                UNION ALL SELECT 1 FROM participants
+                UNION ALL SELECT 1 FROM settings WHERE key GLOB 'open_history_cursor/*')",
+            [],
+            |row| row.get(0),
+        )
     }
 
     pub fn save_message(&self, thread: &str, m: &Message) {
@@ -372,6 +395,21 @@ impl Db {
 
     pub fn load_messages(&self, thread: &str, limit: usize) -> Vec<Message> {
         self.load_messages_in_range(thread, 0.0, f64::MAX, limit)
+    }
+
+    /// Use the same ordering as the timeline so a page can end partway through a timestamp tie.
+    pub fn load_messages_earlier(&self, thread: &str, oldest: Option<&Message>, limit: usize) -> Vec<Message> {
+        let Some(oldest) = oldest else { return self.load_messages(thread, limit) };
+        let Ok(mut st) = self.conn.prepare_cached(
+            "SELECT id,sender,text,ts,system,reply_text,media_kind,media_ref,reply_id,reply_ts FROM messages
+             WHERE thread=?1 AND (ts,id)<(?2,?3) AND ts>=0 ORDER BY ts DESC, id DESC LIMIT ?4",
+        ) else { return Vec::new() };
+        let mut page: Vec<_> = st
+            .query_map(params![thread, oldest.ts, oldest.id, limit as i64], Self::decode_message)
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        page.reverse();
+        page
     }
 
     /// Uses `<=` so messages sharing the boundary timestamp are never skipped.

@@ -48,11 +48,15 @@ func resolveThreadAvatar(thread, picture, contact string) {
 
 func isFacebookAvatarSource(source *url.URL) bool {
 	return source.User == nil && (source.Scheme == "" && source.Host == "" ||
-		source.Scheme == "https" && source.Host == "www.facebook.com")
+		source.Scheme == "https" && (source.Host == "www.facebook.com" || source.Host == "web.facebook.com"))
 }
 
 func resolveFallbackAvatar(ctx context.Context, source *url.URL) string {
-	target := &url.URL{Scheme: "https", Host: "www.facebook.com", Path: source.Path, RawQuery: source.RawQuery}
+	host := client.GetEndpoint("host")
+	if host != "www.facebook.com" && host != "web.facebook.com" {
+		host = "www.facebook.com"
+	}
+	target := &url.URL{Scheme: "https", Host: host, Path: source.Path, RawQuery: source.RawQuery}
 	cache := filepath.Join(dataDir(), "media-cache")
 	hash := sha256.Sum256([]byte(source.RequestURI()))
 	stem := fmt.Sprintf("avatar-%x", hash[:16])
@@ -71,7 +75,7 @@ func resolveFallbackAvatar(ctx context.Context, source *url.URL) string {
 	}
 	req.Header = httpLayer.BuildHeaders(true, false)
 	req.Header.Set("Accept", "image/webp,image/png,image/jpeg,image/gif")
-	req.Header.Set("Referer", "https://www.facebook.com/messages/")
+	req.Header.Set("Referer", "https://"+host+"/messages/")
 	// The session header is only sent to the fixed first-party endpoint.
 	transport := *httpLayer.HTTP
 	transport.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

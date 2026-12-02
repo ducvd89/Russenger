@@ -78,7 +78,7 @@ pub fn uri(emoji: &str) -> eframe::egui::ImageSource<'static> {
     // the common ones are part of the program; anything else is fetched once and then kept
     let code = file_code(emoji);
     if let Some(bytes) = embedded::get(&code) {
-        return eframe::egui::ImageSource::Bytes { uri: format!("bytes://emoji/{code}.png").into(), bytes: eframe::egui::load::Bytes::Static(bytes) };
+        return eframe::egui::ImageSource::Bytes { uri: crate::cache::track_image(format!("bytes://emoji/{code}.png")).into(), bytes: eframe::egui::load::Bytes::Static(bytes) };
     }
     eframe::egui::ImageSource::Uri(crate::cache::emoji_uri(&url(emoji)).into())
 }

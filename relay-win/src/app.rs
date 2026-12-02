@@ -10,15 +10,17 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, RichText, Sense, Vec2,
 };
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
 
 const REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "😡"];
 const ROW_H: f32 = 62.0;
 const TEXT_SCALES: [u16; 9] = [80, 85, 90, 95, 100, 110, 120, 130, 140];
+const READ_ATTEMPT_LIMIT: u32 = 6;
 
 #[derive(PartialEq)]
 enum Screen {
@@ -29,6 +31,7 @@ enum Screen {
 enum Action {
     Select(String),
     Send,
+    RestoreFailedDraft,
     Attach,
     React { thread: String, id: String, emoji: String, from_me: bool },
     Unsend { thread: String, id: String },
@@ -108,6 +111,129 @@ struct OutgoingFiles {
     files: Vec<(PathBuf, bool)>,
 }
 
+#[derive(Default)]
+struct Draft {
+    text: String,
+    reply: Option<(String, String, String)>,
+    editing: Option<String>,
+    mentions: Vec<(String, String, bool)>,
+}
+
+struct PendingSend {
+    thread: String,
+    tag: String,
+    draft: Draft,
+}
+
+#[derive(Default)]
+struct SendDrafts {
+    pending: BTreeMap<u64, PendingSend>,
+    failed: VecDeque<PendingSend>,
+    composing: HashMap<String, Draft>,
+}
+
+struct ReadReceipt {
+    target_ts: f64,
+    last_id: String,
+    messages: Vec<(String, String)>,
+    request_id: Option<u64>,
+    retry_at: Option<Instant>,
+    failures: u32,
+}
+
+struct PendingSession {
+    backend: Backend,
+    cookies: Option<String>, // Present when the user submitted a new session.
+    state: SessionVerification,
+}
+
+enum SessionVerification {
+    Waiting(Instant),
+    ConfirmCleanup { account: String, deadline: Instant },
+}
+
+#[derive(Default)]
+struct OlderHistoryCursor {
+    open_id: String,
+    open_ts: i64,
+    open_exhausted: bool,
+    encrypted_before: i64,
+}
+
+impl OlderHistoryCursor {
+    fn from_message(message: Option<&Message>) -> Self {
+        let Some(message) = message else { return Self::default() };
+        let ts = message.ts as i64;
+        Self {
+            open_id: message.id.split('#').next().unwrap_or(&message.id).to_owned(),
+            open_ts: ts,
+            encrypted_before: if ts > 0 { ts + 999 } else { 0 },
+            ..Self::default()
+        }
+    }
+}
+
+const HELPER_ACCOUNT_FILES: &[&str] = &[
+    "history-device.json", "wadevice.db-shm", "wadevice.db-wal", "wadevice.db-journal", "wadevice.db",
+];
+const HELPER_MEDIA_DIRS: &[&str] = &["media-cache", "media"];
+
+fn helper_account_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![crate::paths::helper_data_dir(), vault::data_dir()];
+    #[cfg(windows)]
+    if let Some(roaming) = crate::paths::roaming_helper_data_dir() {
+        dirs.push(roaming);
+    }
+    dirs.sort_unstable();
+    dirs.dedup();
+    dirs
+}
+
+fn has_helper_account_data() -> std::io::Result<bool> {
+    for dir in helper_account_dirs() {
+        for name in HELPER_ACCOUNT_FILES {
+            if dir.join(name).try_exists()? {
+                return Ok(true);
+            }
+        }
+        for name in HELPER_MEDIA_DIRS {
+            match std::fs::read_dir(dir.join(name)) {
+                Ok(mut entries) => {
+                    if entries.next().transpose()?.is_some() {
+                        return Ok(true);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn remove_account_files(dir: &std::path::Path, names: &[&str]) -> std::io::Result<()> {
+    for name in names {
+        match std::fs::remove_file(dir.join(name)) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn clear_helper_account_data(dir: &std::path::Path) -> std::io::Result<()> {
+    remove_account_files(dir, HELPER_ACCOUNT_FILES)?;
+    for name in HELPER_MEDIA_DIRS {
+        match std::fs::remove_dir_all(dir.join(name)) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 pub struct App {
     ctx: egui::Context,
     store: Store,
@@ -117,6 +243,7 @@ pub struct App {
     paste: String,
     login_status: String,
     login_rx: Option<Receiver<String>>,
+    pending_session: Option<PendingSession>,
     reauth_required: bool,
     selected: Option<String>,
     input: String,
@@ -138,6 +265,8 @@ pub struct App {
     history_asked: bool,
     open_history_sync: std::collections::HashMap<String, String>,
     older_loading: HashSet<String>,
+    /// Server pagination is independent of the oldest message revealed from SQLite.
+    older_history_cursors: HashMap<String, OlderHistoryCursor>,
     top_scrolls: u8,
     last_top_scroll: Option<Instant>,
     was_at_chat_top: bool,
@@ -167,16 +296,18 @@ pub struct App {
     cache_mb: u64,
     cache_used: u64,
     cache_checked: Instant,
+    memory_checked: Instant,
     autostart: bool,
-    /// text of recently sent messages by client tag, so a failed send can be put back in the box
-    sent_texts: std::collections::HashMap<String, String>,
+    send_drafts: SendDrafts,
     /// when the oldest not yet shown notification arrived (a burst is collected into one toast)
     pending_since: Option<Instant>,
-    /// measured height of each message row (by id -> (layout signature, height)), so rows far outside
-    /// the window can be skipped while automatically invalidating when text/media/link/grouping changes
-    row_heights: std::collections::HashMap<String, (u64, f32)>,
+    /// measured height of each message row (by id -> (layout signature, height, media_ready)), so rows
+    /// far outside the window can be skipped while invalidating when text/media/link/grouping changes
+    row_heights: std::collections::HashMap<String, (u64, f32, bool)>,
     /// last incoming message id acknowledged to server per thread (so arriving history re-syncs E2EE receipts)
     last_read_msg_id: std::collections::HashMap<String, String>,
+    read_receipts: HashMap<String, ReadReceipt>,
+    read_request_id: u64,
     /// per chat: is the view parked at the newest message (then it follows new/growing content)
     stuck_bottom: std::collections::HashMap<String, bool>,
     /// message hits for the text in the search box: (thread, text, time)
@@ -364,9 +495,141 @@ fn chat_preview_text(snippet: &str) -> &str {
     }
 }
 
-fn paint_chat_preview(ui: &egui::Ui, origin: egui::Pos2, snippet: &str, max_width: f32, color: Color32) {
-    use crate::emoji::Seg;
+fn preview_excerpt(text: &str, limit: usize) -> &str {
+    text.grapheme_indices(true).nth(limit).map_or(text, |(end, _)| &text[..end])
+}
 
+fn word_slices<'a>(s: &'a str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut seen_space = false;
+    for (i, ch) in s.char_indices() {
+        if ch.is_whitespace() {
+            seen_space = true;
+        } else if seen_space {
+            out.push(&s[start..i]);
+            start = i;
+            seen_space = false;
+        }
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+fn draw_emoji_text(ui: &mut egui::Ui, text: &str, font: FontId, color: Color32, emoji_size: f32, selectable: bool) {
+    let avail_w = ui.available_width().max(1.0);
+    if !crate::emoji::contains_emoji(text) {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, avail_w);
+        job.halign = Align::LEFT;
+        let galley = ui.fonts(|f| f.layout_job(job));
+        let width = galley.size().x.ceil().min(avail_w).max(1.0);
+        ui.allocate_ui_with_layout(Vec2::new(width, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.add(egui::Label::new(galley).selectable(selectable));
+        });
+        return;
+    }
+
+    enum InlineRun<'a> {
+        Text(&'a str),
+        Emoji(&'a str),
+    }
+
+    struct VisualLine<'a> {
+        runs: Vec<InlineRun<'a>>,
+        width: f32,
+    }
+
+    let measure_text = |piece: &str| -> f32 {
+        ui.fonts(|f| f.layout_no_wrap(piece.to_owned(), font.clone(), color).size().x)
+    };
+    let row_h = ui.fonts(|f| f.row_height(&font));
+    let base_ptr = text.as_ptr() as usize;
+    let mut lines: Vec<VisualLine<'_>> = Vec::new();
+
+    for raw_para in text.split('\n') {
+        let para = raw_para.strip_suffix('\r').unwrap_or(raw_para);
+        if para.is_empty() {
+            lines.push(VisualLine { runs: Vec::new(), width: 0.0 });
+            continue;
+        }
+        let mut cur = VisualLine { runs: Vec::new(), width: 0.0 };
+        for segment in crate::emoji::split(para) {
+            match segment {
+                crate::emoji::Seg::Emoji(emoji) => {
+                    if !cur.runs.is_empty() && cur.width + emoji_size > avail_w {
+                        lines.push(cur);
+                        cur = VisualLine { runs: Vec::new(), width: 0.0 };
+                    }
+                    cur.runs.push(InlineRun::Emoji(emoji));
+                    cur.width += emoji_size;
+                }
+                crate::emoji::Seg::Text(chunk) => {
+                    for word in word_slices(chunk) {
+                        let w = measure_text(word);
+                        if !cur.runs.is_empty() && cur.width + w > avail_w {
+                            lines.push(cur);
+                            cur = VisualLine { runs: Vec::new(), width: 0.0 };
+                        }
+                        if let Some(InlineRun::Text(prev)) = cur.runs.last_mut() {
+                            let prev_start = prev.as_ptr() as usize - base_ptr;
+                            let word_end = (word.as_ptr() as usize - base_ptr) + word.len();
+                            if prev_start + prev.len() == word.as_ptr() as usize - base_ptr {
+                                *prev = &text[prev_start..word_end];
+                                cur.width = (cur.width + w).min(avail_w);
+                                continue;
+                            }
+                        }
+                        cur.runs.push(InlineRun::Text(word));
+                        cur.width = (cur.width + w).min(avail_w);
+                    }
+                }
+            }
+        }
+        lines.push(cur);
+    }
+
+    let block_width = lines.iter().map(|l| l.width.ceil()).fold(1.0_f32, f32::max).min(avail_w);
+    ui.allocate_ui_with_layout(Vec2::new(block_width, 0.0), Layout::top_down(Align::Min), |ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+        for line in lines {
+            if line.runs.is_empty() {
+                ui.add_space(row_h);
+                continue;
+            }
+            if let [InlineRun::Text(only)] = line.runs.as_slice() {
+                let mut job = egui::text::LayoutJob::simple((*only).to_owned(), font.clone(), color, block_width);
+                job.halign = Align::LEFT;
+                let galley = ui.fonts(|f| f.layout_job(job));
+                ui.add(egui::Label::new(galley).selectable(selectable));
+                continue;
+            }
+            let has_emoji = line.runs.iter().any(|r| matches!(r, InlineRun::Emoji(_)));
+            let line_h = if has_emoji { emoji_size.max(row_h) } else { row_h };
+            ui.allocate_ui_with_layout(Vec2::new(block_width, line_h), Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                for run in line.runs {
+                    match run {
+                        InlineRun::Text(piece) => {
+                            let mut job = egui::text::LayoutJob::simple(piece.to_owned(), font.clone(), color, block_width);
+                            job.halign = Align::LEFT;
+                            let galley = ui.fonts(|f| f.layout_job(job));
+                            ui.add(egui::Label::new(galley).selectable(selectable));
+                        }
+                        InlineRun::Emoji(emoji) => {
+                            ui.add(egui::Image::new(crate::emoji::uri(emoji))
+                                .fit_to_exact_size(Vec2::splat(emoji_size))
+                                .alt_text(emoji));
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn paint_chat_preview(ui: &egui::Ui, origin: egui::Pos2, snippet: &str, max_width: f32, color: Color32) {
     let preview = chat_preview_text(snippet);
     let translated;
     let text = if i18n::current() == Language::English {
@@ -379,7 +642,15 @@ fn paint_chat_preview(ui: &egui::Ui, origin: egui::Pos2, snippet: &str, max_widt
     } else {
         preview
     };
-    let font = theme::body(ui, 13.5);
+    paint_preview_line(ui, origin, text, max_width, theme::body(ui, 13.5), color);
+}
+
+fn paint_preview_line(ui: &egui::Ui, origin: egui::Pos2, text: &str, max_width: f32, font: FontId, color: Color32) {
+    use crate::emoji::Seg;
+
+    if max_width <= 0.0 {
+        return;
+    }
     let painter = ui.painter();
     let measure = |text: &str| painter.layout_no_wrap(text.to_owned(), font.clone(), color).size().x;
     let emoji_size = 14.0 * theme::text_scale(ui);
@@ -419,6 +690,26 @@ fn paint_chat_preview(ui: &egui::Ui, origin: egui::Pos2, snippet: &str, max_widt
     }
 }
 
+fn center_square_uv(size: Vec2) -> egui::Rect {
+    if size.x > size.y && size.x > 0.0 {
+        let pad = (1.0 - size.y / size.x) * 0.5;
+        egui::Rect::from_min_max(egui::pos2(pad, 0.0), egui::pos2(1.0 - pad, 1.0))
+    } else if size.y > size.x && size.y > 0.0 {
+        let pad = (1.0 - size.x / size.y) * 0.5;
+        egui::Rect::from_min_max(egui::pos2(0.0, pad), egui::pos2(1.0, 1.0 - pad))
+    } else {
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+    }
+}
+
+fn fit_within(raw: Vec2, max_size: Vec2) -> Vec2 {
+    if raw.x <= 0.0 || raw.y <= 0.0 {
+        return Vec2::splat(1.0);
+    }
+    let scale = (max_size.x / raw.x).min(max_size.y / raw.y).min(1.0);
+    (raw * scale).max(Vec2::splat(1.0))
+}
+
 /// Draw the first usable image, or a stable initials badge while pictures load.
 fn avatar<'a>(
     ui: &mut egui::Ui,
@@ -431,13 +722,13 @@ fn avatar<'a>(
     let mut pending = false;
     for source in sources.into_iter().filter(|source| !source.is_empty()) {
         let uri = crate::cache::image_uri(source);
-        let mut texture = ctx_texture(ui, &uri, size);
-        if texture.is_err() && uri != source && (source.starts_with("https://") || source.starts_with("http://")) {
-            texture = ctx_texture(ui, source, size);
-        }
-        match texture {
+        match ctx_texture(ui, &uri, size) {
             Ok(egui::load::TexturePoll::Ready { texture }) => {
-                egui::Image::from_texture(texture).corner_radius(CornerRadius::same((size / 2.0) as u8)).paint_at(ui, rect);
+                egui::Image::from_texture(texture)
+                    .uv(center_square_uv(texture.size))
+                    .maintain_aspect_ratio(false)
+                    .corner_radius(CornerRadius::same((size / 2.0).round() as u8))
+                    .paint_at(ui, rect);
                 return true;
             }
             Ok(egui::load::TexturePoll::Pending { .. }) => pending = true,
@@ -762,6 +1053,7 @@ impl App {
             paste: String::new(),
             login_status: String::new(),
             login_rx: None,
+            pending_session: None,
             reauth_required,
             selected: None,
             input: String::new(),
@@ -783,6 +1075,7 @@ impl App {
             history_asked: false,
             open_history_sync: Default::default(),
             older_loading: Default::default(),
+            older_history_cursors: Default::default(),
             top_scrolls: 0,
             last_top_scroll: None,
             was_at_chat_top: false,
@@ -809,11 +1102,14 @@ impl App {
             cache_mb,
             cache_used: 0,
             cache_checked: Instant::now(),
+            memory_checked: Instant::now(),
             autostart: notify::autostart_enabled(),
-            sent_texts: Default::default(),
+            send_drafts: Default::default(),
             pending_since: None,
             row_heights: Default::default(),
             last_read_msg_id: Default::default(),
+            read_receipts: Default::default(),
+            read_request_id: 0,
             stuck_bottom: Default::default(),
             search_hits: Vec::new(),
             search_for: String::new(),
@@ -892,6 +1188,18 @@ impl App {
 
     fn start_backend(&mut self) {
         let Some(cookies) = self.cookies.clone() else { return };
+        if self.pending_session.is_some() {
+            return;
+        }
+        self.reset_backend_state();
+        if let Err(e) = self.verify_session(&cookies, false) {
+            self.store.last_error = Some(tr!("Không chạy được relay-helper: {e}", "Could not start the relay helper: {e}";));
+        }
+    }
+
+    fn reset_backend_state(&mut self) {
+        self.recover_interrupted_sends();
+        self.retry_interrupted_reads();
         self.backend = None; // drop kills the old helper
         self.store.ready = false;
         self.store.exited = false;
@@ -908,14 +1216,18 @@ impl App {
         self.store.history_state.clear();
         self.store.typing.clear();
         self.last_read_msg_id.clear();
+    }
+
+    fn verify_session(&mut self, cookies: &str, interactive: bool) -> std::io::Result<()> {
         let c = self.ctx.clone();
-        match Backend::spawn(move || c.request_repaint()) {
-            Ok(mut b) => {
-                b.login(&cookies);
-                self.backend = Some(b);
-            }
-            Err(e) => self.store.last_error = Some(tr!("Không chạy được relay-helper: {e}", "Could not start the relay helper: {e}";)),
-        }
+        let mut backend = Backend::spawn(move || c.request_repaint())?;
+        backend.verify_session(cookies)?;
+        self.pending_session = Some(PendingSession {
+            backend,
+            cookies: interactive.then(|| cookies.to_owned()),
+            state: SessionVerification::Waiting(Instant::now() + Duration::from_secs(50)),
+        });
+        Ok(())
     }
 
     /// Ask for older chats, starting after the oldest regular chat stored here.
@@ -938,9 +1250,13 @@ impl App {
     }
 
     fn send_cmd(&mut self, v: serde_json::Value) {
-        if let Some(b) = self.backend.as_mut() {
-            b.send(v);
-        }
+        let _ = self.dispatch_cmd(v);
+    }
+
+    fn dispatch_cmd(&mut self, v: serde_json::Value) -> std::io::Result<()> {
+        self.backend.as_mut()
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotConnected))?
+            .send(v)
     }
 
     fn spawn_login_window(&mut self) {
@@ -963,62 +1279,234 @@ impl App {
     }
 
     fn finish_login(&mut self, cookies: String) {
-        if !(cookies.contains("c_user=") && cookies.contains("xs=")) {
-            self.login_status = tr!("Cookie không hợp lệ: cần có c_user và xs (định dạng: tên=giá trị; tên=giá trị).", "Invalid cookies. Include c_user and xs as name=value; name=value.").into();
+        if self.pending_session.is_some() || self.backend.is_some() {
             return;
         }
-        // a different account must not inherit the previous one's chats and encryption keys
-        let account = cookies.split(';').filter_map(|c| c.trim().strip_prefix("c_user=")).next().unwrap_or("").to_string();
-        let saved = self.store.db.as_ref().and_then(|d| d.get_setting("account"));
-        if saved.as_deref().map(|a| a != account).unwrap_or(false) {
-            if self.reauth_required {
-                self.login_status = tr!("Hãy đăng nhập lại bằng cùng tài khoản Facebook.", "Sign in again with the same Facebook account.").into();
+        match self.verify_session(&cookies, true) {
+            Ok(()) => self.login_status = tr!("Đang xác minh phiên Facebook…", "Verifying the Facebook session…").into(),
+            Err(e) => self.login_status = tr!("Không chạy được relay-helper: {e}", "Could not start the relay helper: {e}";),
+        }
+    }
+
+    fn pump_session_verification(&mut self) {
+        let Some(pending) = &self.pending_session else { return };
+        let deadline = match pending.state {
+            SessionVerification::Waiting(deadline) => deadline,
+            SessionVerification::ConfirmCleanup { deadline, .. } => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    self.pending_session = None;
+                    self.report_verification_failure(true, false);
+                } else {
+                    self.ctx.request_repaint_after(remaining);
+                }
                 return;
             }
-            self.wipe_account_data();
+        };
+        let deadline = deadline.saturating_duration_since(Instant::now());
+        let event = loop {
+            match pending.backend.events.try_recv() {
+                Ok(event) if matches!(event["type"].as_str(), Some("sessionVerified" | "needLogin" | "error" | "exited")) => break event,
+                Ok(_) => continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break json!({"type": "exited"}),
+                Err(_) if deadline.is_zero() => break json!({"type": "exited"}),
+                Err(_) => {
+                    self.ctx.request_repaint_after(deadline);
+                    return;
+                }
+            }
+        };
+        let mut pending = self.pending_session.take().unwrap();
+        let interactive = pending.cookies.is_some();
+        let account = event["account"].as_str().and_then(|value| {
+            value.parse::<i64>().ok().filter(|id| *id > 0).map(|id| (value, id))
+        });
+        let (Some("sessionVerified"), Some((account, verified_id))) = (event["type"].as_str(), account) else {
+            self.report_verification_failure(interactive, event["type"] == "needLogin");
+            return;
+        };
+
+        if self.store.db.is_none() {
+            self.store.db = Db::open().ok();
         }
-        if let Some(db) = &self.store.db {
-            db.set_setting("account", &account);
+        let Some(db) = &self.store.db else {
+            self.login_storage_error();
+            return;
+        };
+        let Ok(saved) = db.account() else {
+            self.login_storage_error();
+            return;
+        };
+        let saved = saved.and_then(|id| id.parse::<i64>().ok()).filter(|id| *id > 0);
+        let switching = saved.is_some_and(|id| id != verified_id);
+        if switching && (self.reauth_required || !interactive) {
+            if !interactive {
+                self.require_login();
+            }
+            self.login_status = tr!("Hãy đăng nhập lại bằng cùng tài khoản Facebook.", "Sign in again with the same Facebook account.").into();
+            return;
         }
-        vault::save_cookies(&cookies);
-        self.cookies = Some(cookies);
+        if saved.is_none() {
+            let (Ok(has_chats), Ok(has_devices)) = (db.has_account_data(), has_helper_account_data()) else {
+                self.login_storage_error();
+                return;
+            };
+            if has_chats || has_devices {
+                if interactive && !self.reauth_required {
+                    pending.state = SessionVerification::ConfirmCleanup {
+                        account: account.to_owned(),
+                        deadline: Instant::now() + Duration::from_secs(120),
+                    };
+                    self.pending_session = Some(pending);
+                    self.login_status = tr!("Không xác định được tài khoản của dữ liệu đã lưu. Bạn có thể xóa dữ liệu này để đăng nhập.", "The saved data has no account association. You can clear it to sign in.").into();
+                    self.ctx.request_repaint_after(Duration::from_secs(120));
+                } else {
+                    if !interactive {
+                        self.require_login();
+                    }
+                    self.login_status = tr!("Không xác định được tài khoản của dữ liệu đã lưu. Hãy đăng xuất để chọn cách tiếp tục.", "The saved data has no account association. Sign out to choose how to proceed.").into();
+                }
+                return;
+            }
+        }
+        self.activate_verified_session(pending, account, switching);
+    }
+
+    fn confirm_unlinked_login(&mut self) {
+        let Some(pending) = self.pending_session.take() else { return };
+        let SessionVerification::ConfirmCleanup { account, deadline } = &pending.state else { return };
+        if Instant::now() >= *deadline {
+            self.report_verification_failure(true, false);
+            return;
+        }
+        let account = account.clone();
+        self.activate_verified_session(pending, &account, true);
+    }
+
+    fn report_verification_failure(&mut self, interactive: bool, rejected: bool) {
+        if rejected {
+            if !interactive {
+                self.require_login();
+            }
+            self.login_status = tr!("Không xác minh được phiên Facebook. Hãy đăng nhập lại hoặc kiểm tra cookie c_user và xs.", "Facebook did not verify the session. Sign in again or check the c_user and xs cookies.").into();
+        } else {
+            self.login_status = tr!("Chưa xác minh được phiên Facebook. Hãy thử lại.", "Could not verify the Facebook session. Try again.").into();
+            if !interactive {
+                self.store.last_error = Some(self.login_status.clone());
+                self.store.exited = true;
+            }
+        }
+    }
+
+    fn activate_verified_session(&mut self, mut pending: PendingSession, account: &str, switching: bool) {
+        if !pending.backend.is_alive() {
+            self.report_verification_failure(pending.cookies.is_some(), false);
+            return;
+        }
+        if !self.prepare_verified_storage(pending.cookies.as_deref(), account, switching, vault::save_cookies) {
+            self.login_storage_error();
+            return;
+        }
+        if let Some(cookies) = pending.cookies {
+            self.reset_backend_state();
+            self.cookies = Some(cookies);
+        }
+        if pending.backend.activate_session(account).is_err() {
+            self.login_status = tr!("Không kết nối được với relay-helper. Hãy thử lại.", "Could not connect to the relay helper. Try again.").into();
+            self.store.last_error = Some(self.login_status.clone());
+            self.store.exited = true;
+            return;
+        }
+        self.backend = Some(pending.backend);
+        self.backend_started = Instant::now();
+        self.store.last_error = None;
         self.paste.clear();
         self.login_status.clear();
         self.screen = Screen::Main;
         #[cfg(target_os = "macos")]
         notify::enable_notifications();
-        self.start_backend();
+    }
+
+    fn prepare_verified_storage(
+        &mut self,
+        cookies: Option<&str>,
+        account: &str,
+        switching: bool,
+        save_cookies: impl FnOnce(&str) -> bool,
+    ) -> bool {
+        // Saving a new credential can fail, for example if Keychain access is declined.
+        // Stage it before deleting any account history. On restart the DB owner still
+        // rejects credentials for a different account until cleanup has completed.
+        if cookies.is_some_and(|value| !save_cookies(value)) {
+            return false;
+        }
+        let prepared = (!switching || self.wipe_account_data().is_ok())
+            && self.store.db.as_ref().is_some_and(|db| db.set_account(account).is_ok());
+        if !prepared && cookies.is_some() && !self.cookies.as_deref().is_some_and(vault::save_cookies) {
+            vault::clear_cookies();
+        }
+        prepared
+    }
+
+    fn login_storage_error(&mut self) {
+        self.login_status = tr!("Không thể cập nhật dữ liệu tài khoản trên thiết bị. Hãy thử lại.", "Could not update this device’s account data. Try again.").into();
+        self.store.last_error = Some(self.login_status.clone());
     }
 
     /// Delete everything stored for the previous account (messages, keys, pictures).
-    fn wipe_account_data(&mut self) {
+    fn wipe_account_data(&mut self) -> std::io::Result<()> {
         #[cfg(target_os = "macos")]
         notify::clear_notifications();
         self.backend = None; // stops the helper so its files can be removed
-        self.store = Store::with_db(None); // closes relay.db
         let d = vault::data_dir();
-        for f in ["relay.db", "relay.db-wal", "relay.db-shm", "history-device.json"] {
-            let _ = std::fs::remove_file(d.join(f));
-        }
-        #[cfg(target_os = "macos")]
-        for f in ["wadevice.db", "wadevice.db-wal", "wadevice.db-shm"] {
-            let _ = std::fs::remove_file(d.join(f));
-        }
-        #[cfg(windows)]
-        if let Some(a) = std::env::var_os("APPDATA") {
-            let r = PathBuf::from(a).join("Relay");
-            for f in ["wadevice.db", "wadevice.db-wal", "wadevice.db-shm"] {
-                let _ = std::fs::remove_file(r.join(f));
+        cache::clear_account(|| {
+            for dir in helper_account_dirs() {
+                clear_helper_account_data(&dir)?;
             }
-        }
-        cache::clear();
+            Ok(())
+        })?;
+        self.store = Store::with_db(None); // closes relay.db
+        let cleared = remove_account_files(&d, &["relay.db-shm", "relay.db-wal", "relay.db-journal", "relay.db"]);
         self.store = Store::with_db(Db::open().ok());
+        cleared?;
         if let Some(db) = &self.store.db {
             db.set_setting("language", i18n::current().code());
         }
+        self.clear_account_composer_state();
+        if let Some(outgoing) = self.outgoing.take() {
+            for (path, temporary) in outgoing.files {
+                if temporary {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        (self.pick_tx, self.pick_rx) = channel();
+        self.image_copy_rx = None;
+        self.image_copy_feedback = None;
+        self.requested.clear();
         self.resolved_avatars.clear();
         self.avatar_attempts.clear();
         self.selected = None;
+        self.viewer = None;
+        self.pin.clear();
+        self.repaired.clear();
+        self.search.clear();
+        self.search_hits.clear();
+        self.search_for.clear();
+        self.unread_list_members.clear();
+        self.row_heights.clear();
+        self.stuck_bottom.clear();
+        self.pending_since = None;
+        self.open_history_sync.clear();
+        self.older_loading.clear();
+        self.older_history_cursors.clear();
+        self.inbox_history_attempts.clear();
+        self.history_anchor = None;
+        self.scroll_to_message = None;
+        self.quote_highlight = None;
+        self.pending_quote = None;
+        self.tab = Tab::Chats;
+        Ok(())
     }
 
     fn logout(&mut self) {
@@ -1034,7 +1522,8 @@ impl App {
         vault::clear_cookies();
         self.set_reauth_required(false);
         self.cookies = None;
-        self.backend = None;
+        self.reset_backend_state();
+        self.pending_session = None;
         self.selected = None;
         self.screen = Screen::Login;
         self.login_status = tr!("Đã đăng xuất. Đăng nhập lại cùng tài khoản thì tin nhắn đã lưu vẫn còn; đổi tài khoản sẽ xóa dữ liệu cũ.", "Signed out. Sign in with the same account to keep saved messages. Switching accounts clears the old data.").into();
@@ -1045,6 +1534,21 @@ impl App {
         if let Some(db) = &self.store.db {
             db.set_setting("reauth_required", if required { "on" } else { "off" });
         }
+    }
+
+    fn require_login(&mut self) {
+        self.recover_interrupted_sends();
+        self.retry_interrupted_reads();
+        self.set_reauth_required(true);
+        vault::clear_cookies();
+        self.cookies = None;
+        self.backend = None;
+        self.reconnect_at = None;
+        self.retry = 0;
+        self.login_status.clear();
+        self.store.need_login = false;
+        self.store.ready = false;
+        self.store.exited = false;
     }
 
     fn pump_events(&mut self) {
@@ -1082,8 +1586,17 @@ impl App {
                     if let (Some(thread), Some(state)) = (ev["thread"].as_str(), ev["state"].as_str()) {
                         if ev["older"].as_bool().unwrap_or(false) {
                             self.older_loading.remove(thread);
+                            let cursor = self.older_history_cursors.entry(thread.to_owned()).or_default();
+                            if let (Some(id), Some(ts)) = (ev["beforeId"].as_str(), ev["beforeTs"].as_i64()) {
+                                id.clone_into(&mut cursor.open_id);
+                                cursor.open_ts = ts;
+                            }
                             if state == "exhausted" {
-                                self.store.history_done.insert(thread.to_owned());
+                                if thread.starts_with("e:") {
+                                    cursor.open_exhausted = true;
+                                } else {
+                                    self.store.history_done.insert(thread.to_owned());
+                                }
                             }
                             continue;
                         }
@@ -1098,12 +1611,30 @@ impl App {
                         }
                     }
                 } else {
-                    if ev["type"] == "historyPage" {
+                    if ev["type"] == "historyPage" && ev["older"].as_bool() != Some(false) {
                         if let Some(thread) = ev["thread"].as_str() {
                             self.older_loading.remove(thread);
+                            if let Some(before) = ev["before"].as_i64().filter(|before| *before > 0) {
+                                let cursor = self.older_history_cursors.entry(thread.to_owned()).or_default();
+                                cursor.encrypted_before = before;
+                            }
                         }
                     }
                     self.store.apply(ev);
+                    match ev["type"].as_str() {
+                        Some("sent" | "sendFailed") => {
+                            if let Some(tag) = ev["clientTag"].as_str() {
+                                self.finish_send(tag, ev["type"] == "sent");
+                            }
+                        }
+                        Some("readResult") => self.finish_read_receipt(ev),
+                        Some("e2eeConnected") => self.reset_read_backoff(true),
+                        Some("exited") => {
+                            self.recover_interrupted_sends();
+                            self.retry_interrupted_reads();
+                        }
+                        _ => {}
+                    }
                 }
             }
             if let Some(db) = &self.store.db {
@@ -1124,6 +1655,7 @@ impl App {
             }
         }
         if became_ready && !self.store.need_login {
+            self.reset_read_backoff(false);
             if self.reauth_required {
                 self.set_reauth_required(false);
                 self.login_status.clear();
@@ -1133,16 +1665,7 @@ impl App {
             }
         }
         if self.store.need_login {
-            self.set_reauth_required(true);
-            vault::clear_cookies();
-            self.cookies = None;
-            self.backend = None;
-            self.reconnect_at = None;
-            self.retry = 0;
-            self.login_status.clear();
-            self.store.need_login = false;
-            self.store.ready = false;
-            self.store.exited = false;
+            self.require_login();
         } else if self.store.exited && self.reconnect_at.is_none() && self.cookies.is_some() {
             // the helper is one-shot: respawn it, waiting longer after every failed attempt
             let wait = if self.store.ready { 3 } else { (10u64 << self.retry.min(5)).min(300) };
@@ -1260,68 +1783,162 @@ impl App {
         {
             self.unread_list_members.insert(thread.to_owned());
         }
-        let prev_synced = self.store.threads.get(thread).map(|t| t.synced_read_up_to).unwrap_or(0.0);
-        let thread_ts = self.store.threads.get(thread).map(|t| t.last_activity).unwrap_or(0.0);
-        let stored_read = self.store.threads.get(thread).map(|t| t.read_up_to).unwrap_or(0.0);
-        let mut max_msg_ts = 0.0f64;
-        let mut last_in: Option<(String, String)> = None;
-        let mut unread_ids: Vec<String> = Vec::new();
-        if let Some(list) = self.store.messages.get(thread) {
-            for m in list.iter().filter(|m| !m.pending) {
-                max_msg_ts = max_msg_ts.max(m.ts);
-                if !self.store.self_id.is_empty() && m.sender != self.store.self_id && !m.system {
-                    let base_id = m.id.split('#').next().unwrap_or(&m.id).to_string();
-                    if m.ts > prev_synced - 1000.0 && !unread_ids.contains(&base_id) {
-                        unread_ids.push(base_id.clone());
-                    }
-                    last_in = Some((base_id, m.sender.clone()));
-                }
-            }
-        } else if let Some(db) = &self.store.db {
-            if let Some((id, sender)) = db.latest_incoming(thread, &self.store.self_id) {
-                let base_id = id.split('#').next().unwrap_or(&id).to_string();
-                unread_ids.push(base_id.clone());
-                last_in = Some((base_id, sender));
-            }
-        }
-        if unread_ids.len() > 25 {
-            let drop_n = unread_ids.len() - 25;
-            unread_ids.drain(0..drop_n);
-        }
-        let target_ts = thread_ts.max(max_msg_ts).max(stored_read);
-        let (last_id, last_sender) = last_in.unwrap_or_default();
-        let sent_to_server = self.store.ready && self.backend.is_some() && (target_ts > 0.0 || !last_id.is_empty());
-        if sent_to_server {
-            self.send_cmd(json!({
-                "cmd": "markReadServer",
-                "thread": thread,
-                "id": last_id,
-                "ids": unread_ids,
-                "sender": last_sender,
-                "ts": target_ts as i64,
-            }));
-            if !last_id.is_empty() {
-                self.last_read_msg_id.insert(thread.to_string(), last_id);
-            }
-        }
+        let max_msg_ts = self.store.messages.get(thread).into_iter().flatten()
+            .filter(|m| !m.pending)
+            .map(|m| m.ts)
+            .fold(0.0f64, f64::max);
         if let Some(t) = self.store.threads.get_mut(thread) {
-            let mut dirty = false;
-            if t.unread {
+            let target_ts = t.last_activity.max(max_msg_ts).max(t.read_up_to);
+            if t.unread || target_ts > t.read_up_to {
                 t.unread = false;
-                dirty = true;
-            }
-            if target_ts > t.read_up_to {
                 t.read_up_to = target_ts;
-                dirty = true;
-            }
-            if sent_to_server && target_ts > t.synced_read_up_to {
-                t.synced_read_up_to = target_ts;
-                dirty = true;
-            }
-            if dirty {
                 if let Some(db) = &self.store.db {
                     db.save_thread(t);
                 }
+            }
+        }
+        self.sync_read_receipt(thread);
+    }
+
+    fn sync_read_receipt(&mut self, thread: &str) {
+        if !self.store.ready || self.store.exited || self.backend.is_none() {
+            return;
+        }
+        let Some(t) = self.store.threads.get(thread) else { return };
+        // An open thread can become encrypted while a receipt is pending. Wait for
+        // the previous attempt to finish before dispatching one for its new ID.
+        let previous_key = self.read_receipts.keys()
+            .find(|key| key.as_str() != thread && self.store.canonical_thread(key) == thread)
+            .cloned();
+        if let Some(previous) = previous_key {
+            if self.read_receipts[&previous].request_id.is_some() {
+                return;
+            }
+            self.read_receipts.remove(&previous);
+        }
+        let now = Instant::now();
+        if self.read_receipts.get(thread).is_some_and(|receipt| {
+            receipt.failures >= READ_ATTEMPT_LIMIT && t.read_up_to > receipt.target_ts
+        }) {
+            self.read_receipts.remove(thread);
+        }
+        if self.read_receipts.get(thread).is_some_and(|receipt| {
+            receipt.request_id.is_some()
+                || receipt.failures >= READ_ATTEMPT_LIMIT
+                || receipt.retry_at.is_some_and(|at| at > now)
+        }) || self.read_receipts.values().filter(|receipt| receipt.request_id.is_some()).count() >= 5 {
+            return;
+        }
+        if !self.read_receipts.contains_key(thread) {
+            let Some(receipt) = self.prepare_read_receipt(thread, t) else { return };
+            self.read_receipts.insert(thread.to_owned(), receipt);
+        }
+        let receipt = &self.read_receipts[thread];
+        self.read_request_id += 1;
+        let request_id = self.read_request_id;
+        let command = json!({
+            "cmd": "markReadServer",
+            "requestId": request_id,
+            "thread": thread,
+            "messages": receipt.messages,
+            "ts": receipt.target_ts as i64,
+        });
+        if self.dispatch_cmd(command).is_ok() {
+            let receipt = self.read_receipts.get_mut(thread).unwrap();
+            receipt.request_id = Some(request_id);
+            receipt.retry_at = None;
+        } else {
+            self.schedule_read_retry(thread);
+        }
+    }
+
+    fn prepare_read_receipt(&self, thread: &str, t: &Thread) -> Option<ReadReceipt> {
+        let (target_ts, prev_synced) = (t.read_up_to, t.synced_read_up_to);
+        if target_ts <= 0.0 {
+            return None;
+        }
+        let mut last_in: Option<(String, String)> = None;
+        let mut messages: Vec<(String, String)> = Vec::new();
+        if thread.starts_with("e:") && !self.store.self_id.is_empty() {
+            if let Some(list) = self.store.messages.get(thread) {
+                for m in list.iter().filter(|m| !m.pending && !m.system && m.sender != self.store.self_id && m.ts <= target_ts) {
+                    let base_id = m.id.split('#').next().unwrap_or(&m.id).to_owned();
+                    if m.ts > prev_synced - 1000.0 && !messages.iter().any(|(id, _)| *id == base_id) {
+                        messages.push((base_id.clone(), m.sender.clone()));
+                    }
+                    last_in = Some((base_id, m.sender.clone()));
+                }
+            } else if let Some(db) = self.store.db.as_ref().filter(|_| t.last_activity <= target_ts) {
+                if let Some((id, sender)) = db.latest_incoming(thread, &self.store.self_id) {
+                    let base_id = id.split('#').next().unwrap_or(&id).to_owned();
+                    last_in = Some((base_id, sender));
+                }
+            }
+        }
+        let (last_id, last_sender) = last_in.unwrap_or_default();
+        let new_id = !last_id.is_empty() && self.last_read_msg_id.get(thread) != Some(&last_id);
+        if target_ts <= prev_synced && !new_id {
+            return None;
+        }
+        if new_id && !messages.iter().any(|(id, _)| *id == last_id) {
+            messages.push((last_id.clone(), last_sender));
+        }
+        messages.drain(..messages.len().saturating_sub(25));
+        Some(ReadReceipt {
+            target_ts, last_id, messages, request_id: None, retry_at: None, failures: 0,
+        })
+    }
+
+    fn schedule_read_retry(&mut self, thread: &str) {
+        let Some(receipt) = self.read_receipts.get_mut(thread) else { return };
+        receipt.request_id = None;
+        let delay = Duration::from_secs((2 << receipt.failures.min(4)).min(30));
+        receipt.failures += 1;
+        if receipt.failures < READ_ATTEMPT_LIMIT {
+            receipt.retry_at = Some(Instant::now() + delay);
+            self.ctx.request_repaint_after(delay);
+        } else {
+            receipt.retry_at = None;
+        }
+    }
+
+    fn finish_read_receipt(&mut self, ev: &serde_json::Value) {
+        let Some(request_id) = ev["requestId"].as_u64() else { return };
+        let Some(key) = self.read_receipts.iter().find_map(|(thread, receipt)| {
+            (receipt.request_id == Some(request_id)).then(|| thread.clone())
+        }) else { return };
+        if ev["ok"].as_bool() != Some(true) {
+            self.schedule_read_retry(&key);
+            return;
+        }
+        let Some(pending) = self.read_receipts.remove(&key) else { return };
+        let thread = self.store.canonical_thread(&key);
+        if !pending.last_id.is_empty() {
+            self.last_read_msg_id.insert(thread.clone(), pending.last_id);
+        }
+        if let Some(t) = self.store.threads.get_mut(&thread) {
+            if pending.target_ts > t.synced_read_up_to {
+                t.synced_read_up_to = pending.target_ts;
+                if let Some(db) = &self.store.db {
+                    db.save_thread(t);
+                }
+            }
+        }
+    }
+
+    fn retry_interrupted_reads(&mut self) {
+        for receipt in self.read_receipts.values_mut() {
+            receipt.request_id = None;
+            receipt.retry_at = None;
+            receipt.failures = 0;
+        }
+    }
+
+    fn reset_read_backoff(&mut self, encrypted_only: bool) {
+        for (thread, receipt) in &mut self.read_receipts {
+            if receipt.request_id.is_none() && (!encrypted_only || thread.starts_with("e:")) {
+                receipt.retry_at = None;
+                receipt.failures = 0;
             }
         }
     }
@@ -1365,33 +1982,53 @@ impl App {
         true
     }
 
+    fn history_online(&self) -> bool {
+        self.store.ready && self.backend.is_some() && !self.store.exited && !self.reauth_required
+    }
+
+    fn history_request_pending(&self, thread: &str) -> bool {
+        self.history_online() && (self.store.history_busy || self.older_loading.contains(thread)
+            || self.open_history_sync.get(thread).is_some_and(|state| state == "running"))
+    }
+
+    fn encrypted_history_available(&self, thread: &str) -> bool {
+        thread.starts_with("e:") && self.store.history_state == "restored"
+    }
+
+    fn remote_history_available(&self, thread: &str) -> bool {
+        self.history_online() && !self.store.history_done.contains(thread)
+            && (self.encrypted_history_available(thread)
+                || !self.older_history_cursors.get(thread).is_some_and(|cursor| cursor.open_exhausted))
+    }
+
     fn load_earlier(&mut self, thread: &str) {
-        if self.older_loading.contains(thread) || self.store.history_done.contains(thread) {
-            return;
-        }
         self.top_scrolls = 0;
         self.last_top_scroll = None;
-        let oldest = self.store.messages.get(thread)
-            .and_then(|list| list.iter().find(|message| !message.pending)).cloned();
-        let ts = oldest.as_ref().map_or(0.0, |message| message.ts);
-        if let Some(message) = &oldest {
-            self.history_anchor = Some((thread.to_owned(), message.id.clone(), message.id.clone()));
-            self.store.load_cached_history(thread, (ts - 3.0 * DAY_MS).max(0.0), ts);
+        let fetch_remote = self.remote_history_available(thread) && !self.history_request_pending(thread);
+        let fetch_encrypted = self.encrypted_history_available(thread);
+        let oldest = self.store.oldest_loaded_message(thread).cloned();
+        let added = self.store.load_cached_earlier(thread);
+        let cursor = self.older_history_cursors.entry(thread.to_owned())
+            .or_insert_with(|| OlderHistoryCursor::from_message(oldest.as_ref()));
+        if added > 0 {
+            self.ctx.request_repaint();
         }
-        if !self.store.ready || self.backend.is_none() {
+        if let Some(message) = oldest.as_ref().filter(|_| added > 0 || fetch_remote) {
+            self.history_anchor = Some((thread.to_owned(), message.id.clone(), message.id.clone()));
+            self.scroll_bottom = false;
+            self.stuck_bottom.insert(thread.to_owned(), false);
+        }
+        if !fetch_remote {
             return;
         }
-        let before_id = oldest.as_ref().map(|message| message.id.split('#').next().unwrap_or(&message.id)).unwrap_or("");
-        if !thread.starts_with("e:") {
-            self.older_loading.insert(thread.to_owned());
-            self.send_cmd(json!({"cmd": "syncOpenHistory", "thread": thread, "older": true, "beforeId": before_id, "beforeTs": ts as i64}));
-        } else if self.store.history_state == "restored" {
-            self.older_loading.insert(thread.to_owned());
-            let before = if ts > 0.0 { ts as i64 + 999 } else { 0 };
-            self.send_cmd(json!({"cmd": "loadEncryptedHistory", "thread": thread, "before": before, "window": true}));
+        let cmd = if fetch_encrypted {
+            json!({"cmd": "loadEncryptedHistory", "thread": thread, "before": cursor.encrypted_before, "window": true})
         } else {
-            let from_me = oldest.as_ref().is_some_and(|message| message.sender == self.store.self_id);
-            self.send_cmd(json!({"cmd": "loadEarlier", "thread": thread, "oldestId": before_id, "oldestTs": ts as i64, "fromMe": from_me}));
+            json!({"cmd": "syncOpenHistory", "thread": thread, "older": true, "beforeId": cursor.open_id, "beforeTs": cursor.open_ts})
+        };
+        if self.backend.as_mut().is_some_and(|backend| backend.send(cmd).is_ok()) {
+            self.older_loading.insert(thread.to_owned());
+            self.ctx.request_repaint();
         }
     }
 
@@ -1404,23 +2041,27 @@ impl App {
         if text.is_empty() {
             return;
         }
-        let draft_mentions = std::mem::take(&mut self.draft_mentions);
-        self.mention_dismissed_at = None;
-        self.mention_at = None;
-        if let Some(id) = self.editing.take() {
-            self.send_cmd(json!({"cmd": "edit", "thread": th, "id": id, "text": text}));
-            self.input.clear();
+        if !self.store.ready || self.store.exited {
+            self.show_send_unavailable();
+            return;
+        }
+        if let Some(id) = &self.editing {
+            if self.dispatch_cmd(json!({"cmd": "edit", "thread": th, "id": id, "text": text})).is_err() {
+                self.show_send_unavailable();
+                return;
+            }
+            self.take_draft();
             return;
         }
         self.tag += 1;
         let tag = format!("t{}-{}", now_ms(), self.tag);
         let mut cmd = json!({"cmd": "send", "thread": th, "text": text, "clientTag": tag});
-        if let Some((id, _, sender)) = self.reply.take() {
+        if let Some((id, _, sender)) = &self.reply {
             cmd["replyId"] = json!(id);
             cmd["replySender"] = json!(sender);
         }
-        if !draft_mentions.is_empty() {
-            let mut uniq = draft_mentions;
+        if !self.draft_mentions.is_empty() {
+            let mut uniq = self.draft_mentions.clone();
             uniq.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
             uniq.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
             let mut byte_spans: Vec<(usize, usize, String, bool)> = Vec::new();
@@ -1460,16 +2101,93 @@ impl App {
                 cmd["mentions"] = json!(mentions_json);
             }
         }
-        self.send_cmd(cmd);
-        if self.sent_texts.len() > 100 {
-            self.sent_texts.clear();
+        if self.dispatch_cmd(cmd).is_err() {
+            self.show_send_unavailable();
+            return;
         }
-        self.sent_texts.insert(tag.clone(), text.clone());
-        if th.starts_with("e:") {
-            self.store.add_local_echo(&th, &tag, &text);
-        }
-        self.input.clear();
+        let quote = self.reply.as_ref().map(|(id, excerpt, _)| (id.as_str(), excerpt.as_str()));
+        self.store.add_local_echo(&th, &tag, &text, quote);
+        self.ctx.request_repaint();
+        let draft = self.take_draft();
+        self.send_drafts.pending.insert(self.tag, PendingSend { thread: th, tag, draft });
         self.scroll_bottom = true;
+    }
+
+    fn show_send_unavailable(&mut self) {
+        self.store.last_error = Some(tr!(
+            "Chưa kết nối. Bản nháp vẫn ở ô soạn tin.",
+            "Disconnected. Your draft is still in the composer."
+        ).into());
+    }
+
+    fn take_draft(&mut self) -> Draft {
+        self.mention_dismissed_at = None;
+        self.mention_at = None;
+        self.composer_menu = None;
+        Draft {
+            text: std::mem::take(&mut self.input),
+            reply: self.reply.take(),
+            editing: self.editing.take(),
+            mentions: std::mem::take(&mut self.draft_mentions),
+        }
+    }
+
+    fn set_draft(&mut self, draft: Draft) {
+        self.input = draft.text;
+        self.reply = draft.reply;
+        self.editing = draft.editing;
+        self.draft_mentions = draft.mentions;
+        self.focus_input = true;
+    }
+
+    fn composer_empty(&self) -> bool {
+        self.input.is_empty() && self.reply.is_none() && self.editing.is_none()
+    }
+
+    fn restore_failed_draft(&mut self) {
+        if !self.composer_empty() {
+            return;
+        }
+        let Some(thread) = &self.selected else { return };
+        if let Some(index) = self.send_drafts.failed.iter().position(|send| self.store.canonical_thread(&send.thread) == *thread) {
+            if let Some(send) = self.send_drafts.failed.remove(index) {
+                self.set_draft(send.draft);
+            }
+        }
+    }
+
+    fn finish_send(&mut self, tag: &str, sent: bool) {
+        let Some(sequence) = self.send_drafts.pending.iter().find_map(|(sequence, send)| (send.tag == tag).then_some(*sequence)) else { return };
+        if let Some(send) = self.send_drafts.pending.remove(&sequence) {
+            if !sent {
+                self.store.remove_local_echo(&send.thread, tag);
+                self.send_drafts.failed.push_back(send);
+                self.restore_failed_draft();
+            }
+        }
+    }
+
+    fn recover_interrupted_sends(&mut self) {
+        let pending = std::mem::take(&mut self.send_drafts.pending);
+        if pending.is_empty() {
+            return;
+        }
+        for (_, send) in pending {
+            self.store.remove_local_echo(&send.thread, &send.tag);
+            self.send_drafts.failed.push_back(send);
+        }
+        self.store.last_error = Some(tr!(
+            "Mất kết nối trước khi xác nhận gửi. Hãy kiểm tra cuộc trò chuyện trước khi gửi lại.",
+            "The connection closed before delivery was confirmed. Check the chat before sending again."
+        ).into());
+        self.restore_failed_draft();
+    }
+
+    fn clear_account_composer_state(&mut self) {
+        self.take_draft();
+        self.send_drafts = SendDrafts::default();
+        self.last_read_msg_id.clear();
+        self.read_receipts.clear();
     }
 
     fn handle(&mut self, a: Action) {
@@ -1479,6 +2197,22 @@ impl App {
                 self.store.ensure_loaded(&id);
                 self.seen_len = self.store.messages.get(&id).map(|l| l.len()).unwrap_or(0);
                 if self.selected.as_deref() != Some(&id) {
+                    self.row_heights.clear();
+                    if let Some(previous) = self.selected.clone() {
+                        let empty = self.composer_empty();
+                        let draft = self.take_draft();
+                        if !empty {
+                            self.send_drafts.composing.insert(previous, draft);
+                        }
+                    } else {
+                        self.take_draft();
+                    }
+                    let saved = self.send_drafts.composing.keys()
+                        .find(|thread| self.store.canonical_thread(thread) == id)
+                        .cloned();
+                    if let Some(draft) = saved.and_then(|thread| self.send_drafts.composing.remove(&thread)) {
+                        self.set_draft(draft);
+                    }
                     self.top_scrolls = 0;
                     self.last_top_scroll = None;
                     self.was_at_chat_top = false;
@@ -1487,19 +2221,19 @@ impl App {
                     self.pending_quote = None;
                 }
                 self.selected = Some(id.clone());
-                self.reply = None;
-                self.editing = None;
-                self.input.clear();
-                self.draft_mentions.clear();
-                self.mention_dismissed_at = None;
-                self.mention_at = None;
-                self.composer_menu = None;
+                self.restore_failed_draft();
                 self.focus_input = true;
+                if let Some(receipt) = self.read_receipts.get_mut(&id) {
+                    if receipt.failures >= READ_ATTEMPT_LIMIT {
+                        receipt.failures = 0;
+                    }
+                }
                 self.request_refresh(&id);
                 self.mark_read(&id);
                 self.repair_media(&id);
             }
             Action::Send => self.do_send(),
+            Action::RestoreFailedDraft => self.restore_failed_draft(),
             Action::Attach => {
                 if let Some(th) = self.selected.clone() {
                     let tx = self.pick_tx.clone();
@@ -1962,7 +2696,7 @@ impl App {
 
     fn draw_reauth(&mut self, ctx: &egui::Context) {
         let p = theme::palette(self.dark);
-        let busy = self.login_rx.is_some() || (self.backend.is_some() && !self.store.exited);
+        let busy = self.login_rx.is_some() || self.pending_session.is_some() || (self.backend.is_some() && !self.store.exited);
         let (sign_in, sign_out) = theme::dialog(ctx, "reauth", p).show(ctx, |ui| {
             ui.set_width(360.0_f32.min((ctx.screen_rect().width() - 64.0).max(1.0)));
             ui.spacing_mut().item_spacing.y = 10.0;
@@ -2017,7 +2751,7 @@ impl App {
                         ui.label(RichText::new("Russenger").font(theme::semibold(ui, 26.0)).color(p.text));
                         ui.label(RichText::new(if cfg!(windows) { tr!("Messenger gốc, chạy native trên Windows", "Messenger for Windows") } else { tr!("Messenger cho macOS", "Messenger for macOS") }).color(p.secondary).font(theme::body(ui, 13.0)));
                         ui.add_space(18.0);
-                        let waiting = self.login_rx.is_some();
+                        let waiting = self.login_rx.is_some() || self.pending_session.is_some();
                         let btn = egui::Button::new(RichText::new(tr!("Đăng nhập bằng Facebook", "Sign in with Facebook")).font(theme::semibold(ui, 15.0)).color(Color32::WHITE))
                             .fill(p.accent)
                             .corner_radius(CornerRadius::same(10))
@@ -2029,10 +2763,21 @@ impl App {
                             ui.add_space(8.0);
                             ui.label(RichText::new(&self.login_status).color(p.secondary).font(theme::body(ui, 12.5)));
                         }
+                        if self.pending_session.as_ref().is_some_and(|pending| matches!(pending.state, SessionVerification::ConfirmCleanup { .. })) {
+                            ui.horizontal(|ui| {
+                                if ui.button(tr!("Xóa dữ liệu đã lưu và đăng nhập", "Clear saved data and sign in")).clicked() {
+                                    self.confirm_unlinked_login();
+                                }
+                                if ui.button(tr!("Hủy", "Cancel")).clicked() {
+                                    self.pending_session = None;
+                                    self.login_status.clear();
+                                }
+                            });
+                        }
                         ui.add_space(8.0);
                         egui::CollapsingHeader::new(RichText::new(tr!("Nâng cao: dán cookie", "Advanced: paste cookies")).color(p.secondary).font(theme::body(ui, 12.5))).show(ui, |ui| {
                             ui.add(egui::TextEdit::multiline(&mut self.paste).desired_rows(3).desired_width(330.0).password(true).hint_text("datr=…; c_user=…; xs=…"));
-                            if ui.add_enabled(!self.paste.trim().is_empty(), egui::Button::new(tr!("Dùng cookie này", "Use these cookies"))).clicked() {
+                            if ui.add_enabled(!waiting && !self.paste.trim().is_empty(), egui::Button::new(tr!("Dùng cookie này", "Use these cookies"))).clicked() {
                                 let c = self.paste.trim().to_string();
                                 self.finish_login(c);
                             }
@@ -2300,53 +3045,55 @@ impl App {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).drag_to_scroll(false).max_height((area_h - hits_h).max(60.0)).show_rows(ui, row_height, list.len(), |ui, range| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for t in &list[range] {
-                        let selected = self.selected.as_deref() == Some(&t.id);
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_height), Sense::click());
-                        let hover_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
-                        let fill = if selected { p.row_selected } else { p.row_hover.gamma_multiply(hover_t) };
-                        // Telegram-style full-bleed row background edge-to-edge up to the divider
-                        ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
+                        ui.push_id(&t.id, |ui| {
+                            let selected = self.selected.as_deref() == Some(&t.id);
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_height), Sense::click());
+                            let hover_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
+                            let fill = if selected { p.row_selected } else { p.row_hover.gamma_multiply(hover_t) };
+                            // Telegram-style full-bleed row background edge-to-edge up to the divider
+                            ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
 
-                        let name = self.store.display_name(t);
-                        let (fg, sub) = if selected { (Color32::WHITE, Color32::from_white_alpha(205)) } else { (p.text, p.secondary) };
-                        let av = egui::Rect::from_min_size(egui::pos2(rect.left() + 10.0, rect.center().y - 24.0), Vec2::splat(48.0));
-                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(av));
-                        self.draw_thread_avatar(&mut child, t, &name, 48.0, actions);
+                            let name = self.store.display_name(t);
+                            let (fg, sub) = if selected { (Color32::WHITE, Color32::from_white_alpha(205)) } else { (p.text, p.secondary) };
+                            let av = egui::Rect::from_min_size(egui::pos2(rect.left() + 10.0, rect.center().y - 24.0), Vec2::splat(48.0));
+                            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(av));
+                            self.draw_thread_avatar(&mut child, t, &name, 48.0, actions);
 
-                        let tx = av.right() + 10.0;
-                        let right = rect.right() - 13.0;
-                        let time = list_time(t.last_activity);
-                        let time_g = ui.painter().layout_no_wrap(time, theme::body(ui, 12.0), if selected { sub } else { p.secondary });
-                        let time_w = time_g.size().x;
-                        let name_w = (right - tx - time_w - 8.0).max(30.0);
-                        let name_fit = fit_text(ui, &name, &theme::semibold(ui, 14.5), name_w);
-                        ui.painter().text(egui::pos2(tx, rect.top() + 10.0), Align2::LEFT_TOP, name_fit, theme::semibold(ui, 14.5), fg);
-                        ui.painter().galley(egui::pos2(right - time_w, rect.top() + 12.0), time_g, Color32::PLACEHOLDER);
+                            let tx = av.right() + 10.0;
+                            let right = rect.right() - 13.0;
+                            let time = list_time(t.last_activity);
+                            let time_g = ui.painter().layout_no_wrap(time, theme::body(ui, 12.0), if selected { sub } else { p.secondary });
+                            let time_w = time_g.size().x;
+                            let name_w = (right - tx - time_w - 8.0).max(30.0);
+                            let name_fit = fit_text(ui, &name, &theme::semibold(ui, 14.5), name_w);
+                            ui.painter().text(egui::pos2(tx, rect.top() + 10.0), Align2::LEFT_TOP, name_fit, theme::semibold(ui, 14.5), fg);
+                            ui.painter().galley(egui::pos2(right - time_w, rect.top() + 12.0), time_g, Color32::PLACEHOLDER);
 
-                        let badge_w = if t.unread || t.muted { 22.0 } else { 0.0 };
-                        let sn_w = (right - tx - badge_w).max(30.0);
-                        paint_chat_preview(ui, egui::pos2(tx, rect.top() + 33.0 * text_spacing), &t.snippet, sn_w, sub);
-                        if t.unread {
-                            let col = if selected { Color32::WHITE } else if t.muted { p.unread_muted } else { p.unread };
-                            ui.painter().circle_filled(egui::pos2(right - 5.0, rect.top() + 42.0 * text_spacing), 5.0, col);
-                        } else if t.muted {
-                            let mark = egui::Rect::from_center_size(egui::pos2(right - 7.0, rect.top() + 42.0 * text_spacing), Vec2::splat(13.0));
-                            icons::paint(ui.painter(), Icon::Muted, mark, sub);
-                        }
-
-                        if resp.clicked() {
-                            actions.push(Action::Select(t.id.clone()));
-                        }
-                        resp.context_menu(|ui| {
-                            let label = if t.muted { tr!("Bật thông báo", "Unmute notifications") } else { tr!("Tắt thông báo", "Mute notifications") };
-                            if ui.button(label).clicked() {
-                                actions.push(Action::Mute { thread: t.id.clone(), muted: !t.muted });
-                                ui.close_menu();
+                            let badge_w = if t.unread || t.muted { 22.0 } else { 0.0 };
+                            let sn_w = (right - tx - badge_w).max(30.0);
+                            paint_chat_preview(ui, egui::pos2(tx, rect.top() + 33.0 * text_spacing), &t.snippet, sn_w, sub);
+                            if t.unread {
+                                let col = if selected { Color32::WHITE } else if t.muted { p.unread_muted } else { p.unread };
+                                ui.painter().circle_filled(egui::pos2(right - 5.0, rect.top() + 42.0 * text_spacing), 5.0, col);
+                            } else if t.muted {
+                                let mark = egui::Rect::from_center_size(egui::pos2(right - 7.0, rect.top() + 42.0 * text_spacing), Vec2::splat(13.0));
+                                icons::paint(ui.painter(), Icon::Muted, mark, sub);
                             }
-                            if ui.button(RichText::new(tr!("Xóa cuộc trò chuyện", "Delete conversation")).color(p.danger)).clicked() {
-                                actions.push(Action::DeleteThread(t.id.clone()));
-                                ui.close_menu();
+
+                            if resp.clicked() {
+                                actions.push(Action::Select(t.id.clone()));
                             }
+                            resp.context_menu(|ui| {
+                                let label = if t.muted { tr!("Bật thông báo", "Unmute notifications") } else { tr!("Tắt thông báo", "Mute notifications") };
+                                if ui.button(label).clicked() {
+                                    actions.push(Action::Mute { thread: t.id.clone(), muted: !t.muted });
+                                    ui.close_menu();
+                                }
+                                if ui.button(RichText::new(tr!("Xóa cuộc trò chuyện", "Delete conversation")).color(p.danger)).clicked() {
+                                    actions.push(Action::DeleteThread(t.id.clone()));
+                                    ui.close_menu();
+                                }
+                            });
                         });
                     }
                 });
@@ -2358,23 +3105,25 @@ impl App {
                     });
                     egui::ScrollArea::vertical().id_salt("search_hits").auto_shrink([false, false]).max_height((hits_h - 26.0).max(40.0)).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        for (th, text, ts) in &self.search_hits {
-                            let name = self.store.threads.get(th).map(|t| self.store.display_name(t)).unwrap_or_default();
-                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0 * text_spacing), Sense::click());
-                            if resp.hovered() {
-                                ui.painter().rect_filled(rect, CornerRadius::ZERO, p.row_hover);
-                            }
-                            let (tx, right) = (rect.left() + 12.0, rect.right() - 13.0);
-                            let time_g = ui.painter().layout_no_wrap(list_time(*ts), theme::body(ui, 12.0), p.secondary);
-                            let time_w = time_g.size().x;
-                            ui.painter().galley(egui::pos2(right - time_w, rect.top() + 10.0), time_g, Color32::PLACEHOLDER);
-                            let name_fit = fit_text(ui, &name, &theme::semibold(ui, 14.0), (right - tx - time_w - 8.0).max(30.0));
-                            ui.painter().text(egui::pos2(tx, rect.top() + 8.0), Align2::LEFT_TOP, name_fit, theme::semibold(ui, 14.0), p.text);
-                            let snip = fit_text(ui, &around(text, &self.search_for), &theme::body(ui, 13.0), (right - tx).max(30.0));
-                            ui.painter().text(egui::pos2(tx, rect.top() + 28.0 * text_spacing), Align2::LEFT_TOP, snip, theme::body(ui, 13.0), p.secondary);
-                            if resp.clicked() {
-                                actions.push(Action::Select(th.clone()));
-                            }
+                        for (idx, (th, text, ts)) in self.search_hits.iter().enumerate() {
+                            ui.push_id((th, *ts as i64, idx), |ui| {
+                                let name = self.store.threads.get(th).map(|t| self.store.display_name(t)).unwrap_or_default();
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0 * text_spacing), Sense::click());
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(rect, CornerRadius::ZERO, p.row_hover);
+                                }
+                                let (tx, right) = (rect.left() + 12.0, rect.right() - 13.0);
+                                let time_g = ui.painter().layout_no_wrap(list_time(*ts), theme::body(ui, 12.0), p.secondary);
+                                let time_w = time_g.size().x;
+                                ui.painter().galley(egui::pos2(right - time_w, rect.top() + 10.0), time_g, Color32::PLACEHOLDER);
+                                let name_fit = fit_text(ui, &name, &theme::semibold(ui, 14.0), (right - tx - time_w - 8.0).max(30.0));
+                                ui.painter().text(egui::pos2(tx, rect.top() + 8.0), Align2::LEFT_TOP, name_fit, theme::semibold(ui, 14.0), p.text);
+                                let snip = fit_text(ui, &around(text, &self.search_for), &theme::body(ui, 13.0), (right - tx).max(30.0));
+                                ui.painter().text(egui::pos2(tx, rect.top() + 28.0 * text_spacing), Align2::LEFT_TOP, snip, theme::body(ui, 13.0), p.secondary);
+                                if resp.clicked() {
+                                    actions.push(Action::Select(th.clone()));
+                                }
+                            });
                         }
                     });
                 }
@@ -2486,6 +3235,7 @@ impl App {
             // ----- header -----
             egui::TopBottomPanel::top("chat_header")
                 .exact_height(56.0 * theme::text_scale(ui).max(1.0))
+                .show_separator_line(true)
                 .frame(egui::Frame::new().fill(p.sidebar).inner_margin(Margin::symmetric(14, 0)))
                 .show_inside(ui, |ui| {
                     ui.horizontal_centered(|ui| {
@@ -2542,23 +3292,37 @@ impl App {
                             });
                         });
                     });
-                    let r = ui.max_rect();
-                    ui.painter().line_segment([r.left_bottom(), r.right_bottom()], egui::Stroke::new(1.0, p.separator));
                 });
 
             // ----- composer -----
             egui::TopBottomPanel::bottom("composer")
                 .frame(egui::Frame::new().fill(p.sidebar).inner_margin(Margin::symmetric(12, 8)))
                 .show_inside(ui, |ui| {
+                    let failed_count = self.send_drafts.failed.iter()
+                        .filter(|send| self.store.canonical_thread(&send.thread) == th_id)
+                        .count();
+                    if failed_count > 0 {
+                        let label = tr!("Khôi phục bản nháp ({failed_count})", "Restore failed draft ({failed_count})";);
+                        if ui.add_enabled(self.composer_empty(), egui::Button::new(label))
+                            .on_disabled_hover_text(tr!("Hãy hoàn thành bản nháp hiện tại trước.", "Finish the current draft first."))
+                            .clicked()
+                        {
+                            actions.push(Action::RestoreFailedDraft);
+                        }
+                    }
                     if let Some((_, text, sender)) = &self.reply {
-                        let t: String = text.chars().take(90).collect();
                         let who = self.store.sender_name(sender);
-                        self.compose_bar(ui, p, &tr!("Trả lời {who}", "Reply to {who}";), &t, &mut actions);
+                        self.compose_bar(ui, p, &tr!("Trả lời {who}", "Reply to {who}";), preview_excerpt(text, 90), &mut actions);
                     } else if self.editing.is_some() {
-                        self.compose_bar(ui, p, tr!("Sửa tin nhắn", "Edit message"), &self.input.clone().chars().take(90).collect::<String>(), &mut actions);
+                        self.compose_bar(ui, p, tr!("Sửa tin nhắn", "Edit message"), preview_excerpt(&self.input, 90), &mut actions);
                     }
                     let height_id = ui.id().with("composer_row_height");
-                    let row_height = ui.data(|data| data.get_temp::<f32>(height_id)).unwrap_or(38.0);
+                    let min_row_h = (38.0 * theme::text_scale(ui).max(1.0)).round();
+                    let row_height = if self.input.is_empty() {
+                        min_row_h
+                    } else {
+                        ui.data(|data| data.get_temp::<f32>(height_id)).unwrap_or(min_row_h).max(min_row_h)
+                    };
                     let row_size = Vec2::new(ui.available_width(), row_height);
                     ui.allocate_ui_with_layout(row_size, Layout::left_to_right(Align::Center), |ui| {
                         let attach = icons::composer_button(ui, Icon::Attachment, false, p, tr!("Đính kèm ảnh hoặc tệp", "Attach a photo or file"));
@@ -2572,13 +3336,16 @@ impl App {
                             self.sticker_open = false;
                         }
                         if self.emoji_open {
+                            let screen = ui.ctx().screen_rect();
+                            let picker_w = 340.0_f32.min((screen.width() - 16.0).max(180.0));
+                            let px = eb.rect.left().clamp(screen.left() + 8.0, (screen.right() - picker_w - 24.0).max(screen.left() + 8.0));
                             let area = egui::Area::new(egui::Id::new("emoji_picker"))
                                 .order(egui::Order::Foreground)
-                                .fixed_pos(eb.rect.left_top() - Vec2::new(0.0, 8.0))
+                                .fixed_pos(egui::pos2(px, eb.rect.top() - 8.0))
                                 .pivot(Align2::LEFT_BOTTOM)
                                 .show(ui.ctx(), |ui| {
                                     egui::Frame::popup(ui.style()).show(ui, |ui| {
-                                        ui.set_width(340.0);
+                                        ui.set_width(picker_w);
                                         egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.spacing_mut().item_spacing = Vec2::splat(2.0);
@@ -2613,13 +3380,16 @@ impl App {
                             }
                         }
                         if self.sticker_open {
+                            let screen = ui.ctx().screen_rect();
+                            let picker_w = 360.0_f32.min((screen.width() - 16.0).max(180.0));
+                            let px = sb.rect.left().clamp(screen.left() + 8.0, (screen.right() - picker_w - 24.0).max(screen.left() + 8.0));
                             let area = egui::Area::new(egui::Id::new("sticker_picker"))
                                 .order(egui::Order::Foreground)
-                                .fixed_pos(sb.rect.left_top() - Vec2::new(0.0, 8.0))
+                                .fixed_pos(egui::pos2(px, sb.rect.top() - 8.0))
                                 .pivot(Align2::LEFT_BOTTOM)
                                 .show(ui.ctx(), |ui| {
                                     egui::Frame::popup(ui.style()).show(ui, |ui| {
-                                        ui.set_width(360.0);
+                                        ui.set_width(picker_w);
                                         if is_e2ee {
                                             ui.label(RichText::new(tr!("Chưa gửi được sticker trong chat mã hóa đầu cuối.", "Stickers cannot be sent in end-to-end encrypted chats yet.")).font(theme::body(ui, 12.5)).color(p.secondary));
                                         } else if self.store.stickers.is_empty() {
@@ -2750,31 +3520,42 @@ impl App {
                         let enter = composer_focused
                             && picked_mention.is_none()
                             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                        let w = ui.available_width() - 52.0;
-                        let pill_frame = egui::Frame::new().fill(p.input).corner_radius(CornerRadius::same(18)).inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
-                            ui.set_width(w - 28.0);
-                            egui::ScrollArea::vertical().max_height(110.0).min_scrolled_height(22.0).show(ui, |ui| {
-                                let te_out = egui::TextEdit::multiline(&mut self.input)
-                                    .id(id)
-                                    .frame(false)
-                                    .desired_rows(1)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text(RichText::new(tr!("Nhập tin nhắn…", "Type a message…")).color(p.secondary))
-                                    .show(ui);
-                                let r = &te_out.response;
-                                if self.focus_input {
-                                    r.request_focus();
-                                    self.focus_input = false;
-                                }
-                                if r.has_focus() && candidates.is_empty() && self.composer_menu.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                    actions.push(Action::CancelCompose);
-                                }
-                            });
-                        });
+                        let w = (ui.available_width() - 52.0).max(60.0);
+                        let inner_w = (w - 28.0).max(32.0);
+                        // Give the composer pill's child UI up to 126px of vertical headroom so the
+                        // inner ScrollArea can expand past 1 line instead of being clamped to `row_height`.
+                        let pill_bounds = egui::Rect::from_min_size(
+                            egui::pos2(ui.cursor().left(), ui.max_rect().top()),
+                            Vec2::new(w, 126.0_f32.max(row_height)),
+                        );
+                        let pill_frame = ui.scope_builder(
+                            egui::UiBuilder::new().max_rect(pill_bounds).layout(Layout::top_down(Align::Min)),
+                            |ui| {
+                            egui::Frame::new().fill(p.input).corner_radius(CornerRadius::same(18)).inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
+                                ui.set_width(inner_w);
+                                egui::ScrollArea::vertical().max_height(110.0).min_scrolled_height(22.0).auto_shrink([false, true]).show(ui, |ui| {
+                                    let te_out = egui::TextEdit::multiline(&mut self.input)
+                                        .id(id)
+                                        .frame(false)
+                                        .desired_rows(1)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text(RichText::new(tr!("Nhập tin nhắn…", "Type a message…")).color(p.secondary))
+                                        .show(ui);
+                                    let r = &te_out.response;
+                                    if self.focus_input && !ui.ctx().will_discard() {
+                                        r.request_focus();
+                                        self.focus_input = false;
+                                    }
+                                    if r.has_focus() && candidates.is_empty() && self.composer_menu.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                        actions.push(Action::CancelCompose);
+                                    }
+                                });
+                            })
+                        }).inner;
 
-                        let next_height = pill_frame.response.rect.height().max(38.0);
-                        if (next_height - row_height).abs() > 0.25 {
-                            ui.data_mut(|data| data.insert_temp(height_id, next_height));
+                        let next_height = pill_frame.response.rect.height().max(min_row_h);
+                        ui.data_mut(|data| data.insert_temp(height_id, next_height));
+                        if (next_height - row_height).abs() > 0.5 {
                             ui.ctx().request_repaint();
                         }
 
@@ -2977,7 +3758,10 @@ impl App {
 
                         // Floating @mention suggestion popup anchored cleanly above the input pill.
                         if !candidates.is_empty() && picked_mention.is_none() {
-                            let popup_pos = egui::pos2(pill_frame.response.rect.left(), pill_frame.response.rect.top() - 8.0);
+                            let screen = ui.ctx().screen_rect();
+                            let popup_w = pill_frame.response.rect.width().clamp(240.0, 320.0).min((screen.width() - 16.0).max(160.0));
+                            let px = pill_frame.response.rect.left().clamp(screen.left() + 8.0, (screen.right() - popup_w - 8.0).max(screen.left() + 8.0));
+                            let popup_pos = egui::pos2(px, pill_frame.response.rect.top() - 8.0);
                             let pointer_moved = ui.ctx().input(|i| i.pointer.delta() != Vec2::ZERO);
                             let area = egui::Area::new(egui::Id::new("mention_popup"))
                                 .order(egui::Order::Foreground)
@@ -2996,7 +3780,6 @@ impl App {
                                         })
                                         .inner_margin(Margin::symmetric(0, 4))
                                         .show(ui, |ui| {
-                                            let popup_w = pill_frame.response.rect.width().clamp(240.0, 320.0);
                                             ui.set_width(popup_w);
                                             egui::ScrollArea::vertical().id_salt("mention_scroll").max_height(228.0).auto_shrink([false, true]).show(ui, |ui| {
                                                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -3099,6 +3882,8 @@ impl App {
             let (user_scrolled, wheel_y, pointer) = ctx.input(|i| {
                 (i.smooth_scroll_delta.y != 0.0 || i.raw_scroll_delta.y != 0.0, i.raw_scroll_delta.y, i.pointer.hover_pos())
             });
+            let saved_jump = self.scroll_to_message.clone();
+            let saved_scroll_bottom = self.scroll_bottom;
             let mut jump = self.scroll_to_message.take();
             if let Some((thread, anchor, previous_first)) = &mut self.history_anchor {
                 if thread == &th_id && wheel_y >= 0.0 {
@@ -3115,8 +3900,14 @@ impl App {
                 }
             }
             let want_bottom = (std::mem::take(&mut self.scroll_bottom) || (stuck && !user_scrolled)) && jump.is_none();
-            let older_busy = self.older_loading.contains(&th_id) || self.open_history_sync.get(&th_id).is_some_and(|state| state == "running");
-            let older_done = self.store.history_done.contains(&th_id);
+            let history_online = self.history_online();
+            let remote_available = self.remote_history_available(&th_id);
+            let older_busy = self.history_request_pending(&th_id);
+            let remote_can_scroll = !is_e2ee || self.encrypted_history_available(&th_id);
+            let cached_available = (older_busy || !remote_available || !remote_can_scroll)
+                && self.store.has_cached_earlier(&th_id);
+            let can_load_earlier = cached_available || (remote_available && !older_busy);
+            let older_done = !remote_available && !cached_available;
             let mut heights = std::mem::take(&mut self.row_heights);
             if heights.len() > 20_000 {
                 heights.clear();
@@ -3138,51 +3929,70 @@ impl App {
                 let lane = ui.max_rect().x_range();
                 ui.add_space(8.0);
                 ui.vertical_centered(|ui| {
-                    let busy = self.store.history_busy || older_busy;
-                    let done = older_done;
-                    let label = if busy { tr!("Đang tải…", "Loading…") } else if done { tr!("Đã hết tin nhắn cũ", "No earlier messages") } else { tr!("⟳ Tải tin nhắn cũ hơn", "⟳ Load earlier messages") };
+                    let label = if older_busy && !can_load_earlier {
+                        tr!("Đang tải…", "Loading…")
+                    } else if older_done && !history_online {
+                        tr!("Không có tin nhắn cũ hơn đã lưu", "No earlier saved messages")
+                    } else if older_done {
+                        tr!("Đã hết tin nhắn cũ", "No earlier messages")
+                    } else {
+                        tr!("⟳ Tải tin nhắn cũ hơn", "⟳ Load earlier messages")
+                    };
                     let b = egui::Button::new(RichText::new(label).font(theme::body(ui, 12.0)).color(Color32::WHITE)).fill(p.chip).corner_radius(CornerRadius::same(12));
-                    if ui.add_enabled(!busy && !done, b).clicked() {
+                    if ui.add_enabled(can_load_earlier, b).clicked() {
                         actions.push(Action::LoadEarlier);
                     }
                 });
                 ui.add_space(4.0);
                 let clip = ui.clip_rect();
-                let gap = ui.spacing().item_spacing.y;
+                let mut above_delta = 0.0_f32;
                 for (m, meta) in msgs.iter().zip(metas.iter()) {
                     let is_seen = seen_id.as_deref() == Some(m.id.as_str());
-                    let imageish = matches!(m.media_kind.as_deref(), Some("photo" | "image" | "sticker" | "gif")) && m.media_ref.is_some();
-                    let sig: u64 = ((max_w as u64) << 32)
-                        ^ ((m.text.len() as u64) << 16)
-                        ^ ((m.reactions.len() as u64) << 8)
-                        ^ (u64::from(m.media_ref.is_some()))
-                        ^ (u64::from(m.link.is_some()) << 1)
-                        ^ (u64::from(meta.first) << 2)
-                        ^ (u64::from(meta.last) << 3)
-                        ^ (u64::from(meta.new_day) << 4)
-                        ^ (u64::from(is_seen) << 5)
-                        ^ (u64::from(m.pending) << 6)
-                        ^ (u64::from(is_group) << 7);
+                    let sig = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        max_w.to_bits().hash(&mut h);
+                        self.text_scale.hash(&mut h);
+                        m.text.hash(&mut h);
+                        m.sender.hash(&mut h);
+                        m.media_kind.hash(&mut h);
+                        m.media_ref.hash(&mut h);
+                        m.reply_text.hash(&mut h);
+                        m.reply_id.hash(&mut h);
+                        m.reactions.len().hash(&mut h);
+                        if let Some(l) = &m.link {
+                            l.title.hash(&mut h);
+                            l.description.hash(&mut h);
+                            l.subtitle.hash(&mut h);
+                            l.source.hash(&mut h);
+                            l.url.hash(&mut h);
+                            l.image.hash(&mut h);
+                        }
+                        (meta.first, meta.last, meta.new_day, is_seen, m.pending, is_group).hash(&mut h);
+                        h.finish()
+                    };
                     let top = ui.cursor().top();
                     let jump_align = jump.as_ref().filter(|(target, _)| target == &m.id).map(|(_, align)| *align);
-                    if let Some(&(old_sig, h)) = heights.get(&m.id) {
-                        let img_unloaded = imageish && crate::cache::exists(m.media_ref.as_deref().unwrap_or("")) && h < 64.0;
-                        // far above or below the visible part: keep the space, skip the drawing
-                        if jump_align.is_none() && old_sig == sig && !img_unloaded && (top + h < clip.top() - 400.0 || top > clip.bottom() + 400.0) {
-                            ui.allocate_exact_size(Vec2::new(1.0, (h - gap).max(0.0)), Sense::hover());
+                    let prev_entry = heights.get(&m.id).copied();
+                    if let Some((old_sig, h, ready)) = prev_entry {
+                        // far above or below the visible part: keep the exact measured space, skip drawing
+                        if jump_align.is_none() && old_sig == sig && ready && (top + h < clip.top() - 400.0 || top > clip.bottom() + 400.0) {
+                            ui.add_space(h.max(0.0));
                             continue;
                         }
                     }
                     // A wide widget may expand egui's content rectangle. Each row uses
-                    // the viewport's original bounds so that expansion cannot shift later rows.
-                    let row_rect = egui::Rect::from_x_y_ranges(lane, top..=top.max(ui.max_rect().bottom()));
-                    let row = ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
+                    // the viewport's horizontal bounds with generous finite vertical headroom,
+                    // salted by message id so widget state never shifts across rows.
+                    let row_rect = egui::Rect::from_x_y_ranges(lane, top..=(top + 10_000.0).max(ui.max_rect().bottom()));
+                    let mut pending_media = false;
+                    let row = ui.scope_builder(egui::UiBuilder::new().id_salt(&m.id).max_rect(row_rect), |ui| {
                         if meta.new_day {
                             ui.add_space(6.0);
                             chip(ui, &day_label(m.ts), p.chip);
                             ui.add_space(6.0);
                         }
-                        self.draw_message(ui, p, &th_id, m, meta, max_w, is_group, &mut actions);
+                        pending_media = self.draw_message(ui, p, &th_id, m, meta, max_w, is_group, &mut actions);
                         if is_seen {
                             ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
                                 ui.add_space(8.0);
@@ -3198,7 +4008,16 @@ impl App {
                         ui.scroll_to_rect(rect, Some(align));
                     }
                     ui.add_space(if meta.last { 8.0 } else { 2.0 });
-                    heights.insert(m.id.clone(), (sig, ui.cursor().top() - top));
+                    let measured_h = ui.cursor().top() - top;
+                    if let Some((_, old_h, _)) = prev_entry {
+                        if !want_bottom && jump.is_none() && top + old_h <= clip.top() && (measured_h - old_h).abs() > 0.5 {
+                            above_delta += measured_h - old_h;
+                        }
+                    }
+                    heights.insert(m.id.clone(), (sig, measured_h, !pending_media));
+                }
+                if above_delta.abs() > 0.5 {
+                    ui.scroll_with_delta(Vec2::new(0.0, -above_delta));
                 }
                 ui.add_space(6.0);
                 // Pictures and link cards change height after they were laid out. While the view is
@@ -3208,6 +4027,12 @@ impl App {
                 }
             });
 
+            if ctx.will_discard() {
+                if self.scroll_to_message.is_none() {
+                    self.scroll_to_message = saved_jump;
+                }
+                self.scroll_bottom |= saved_scroll_bottom;
+            }
             self.row_heights = heights;
 
             let at_top = out.state.offset.y <= 4.0;
@@ -3218,9 +4043,7 @@ impl App {
                 let now = Instant::now();
                 let pause = self.last_top_scroll.replace(now).map(|last| now.duration_since(last));
                 if self.was_at_chat_top && pause.is_none_or(|elapsed| elapsed >= Duration::from_millis(150))
-                    && !older_busy && !older_done && !self.store.history_busy
-                    && self.store.ready && self.backend.is_some()
-                    && (!is_e2ee || self.store.history_state == "restored")
+                    && (cached_available || (can_load_earlier && remote_can_scroll))
                 {
                     if pause.is_some_and(|elapsed| elapsed > Duration::from_secs(3)) {
                         self.top_scrolls = 0;
@@ -3391,9 +4214,16 @@ impl App {
             }
             if child.add(egui::Button::new(RichText::new(tr!("Lưu", "Save")).color(Color32::WHITE)).fill(Color32::from_white_alpha(28)).min_size(Vec2::new(56.0, 34.0))).on_hover_text(tr!("Lưu ảnh về máy", "Save image to device")).clicked() {
                 // local file or remote url; saved from a worker thread so the window never blocks
-                let uri = media_uri(&v.items[v.index].1);
-                let source = uri.strip_prefix("file://").map(|p| p.to_string()).unwrap_or(uri);
-                let ext = std::path::Path::new(source.split(['?', '#']).next().unwrap_or("")).extension().and_then(|e| e.to_str()).unwrap_or("jpg").to_string();
+                let source = v.items[v.index].1.clone();
+                let ext = crate::cache::cached_path(&source)
+                    .and_then(|p| p.extension().and_then(|e| e.to_str()).map(str::to_owned))
+                    .or_else(|| {
+                        std::path::Path::new(source.split(['?', '#']).next().unwrap_or(""))
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "jpg".to_string());
                 std::thread::spawn(move || {
                     if let Some(dest) = rfd::FileDialog::new().set_title(tr!("Lưu ảnh", "Save image")).set_file_name(format!("russenger.{ext}")).save_file() {
                         let _ = crate::cache::save_to(&source, &dest);
@@ -3432,28 +4262,33 @@ impl App {
     }
 
     fn compose_bar(&self, ui: &mut egui::Ui, p: &'static Palette, title: &str, preview: &str, actions: &mut Vec<Action>) {
-        ui.horizontal(|ui| {
-            let (bar, _) = ui.allocate_exact_size(Vec2::new(3.0, 34.0), Sense::hover());
+        let title_font = theme::semibold(ui, 12.5);
+        let preview_font = theme::body(ui, 12.5);
+        let title_h = ui.fonts(|fonts| fonts.row_height(&title_font));
+        let preview_h = ui.fonts(|fonts| fonts.row_height(&preview_font)).max(14.0 * theme::text_scale(ui) + 1.0);
+        let height = (title_h + preview_h).max(34.0);
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), height), Layout::right_to_left(Align::Center), |ui| {
+            if ui.add(egui::Button::new(RichText::new("×").color(p.secondary)).frame(false)).clicked() {
+                actions.push(Action::CancelCompose);
+            }
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(0.0), height), Sense::hover());
+            let bar = egui::Rect::from_min_size(rect.min, Vec2::new(3.0, height));
             ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new(title).font(theme::semibold(ui, 12.5)).color(p.accent));
-                ui.label(RichText::new(preview).font(theme::body(ui, 12.5)).color(p.secondary));
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(egui::Button::new(RichText::new("×").color(p.secondary)).frame(false)).clicked() {
-                    actions.push(Action::CancelCompose);
-                }
-            });
+            let origin = rect.min + Vec2::new(11.0, (height - title_h - preview_h) * 0.5);
+            let width = rect.right() - origin.x;
+            if width > 0.0 {
+                ui.painter().text(origin, Align2::LEFT_TOP, fit_text(ui, title, &title_font, width), title_font, p.accent);
+                paint_preview_line(ui, origin + Vec2::new(0.0, title_h), preview.lines().next().unwrap_or(""), width, preview_font, p.secondary);
+            }
         });
         ui.add_space(6.0);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_message(&self, ui: &mut egui::Ui, p: &'static Palette, th: &str, m: &Message, meta: &RowMeta, max_w: f32, is_group: bool, actions: &mut Vec<Action>) {
+    fn draw_message(&self, ui: &mut egui::Ui, p: &'static Palette, th: &str, m: &Message, meta: &RowMeta, max_w: f32, is_group: bool, actions: &mut Vec<Action>) -> bool {
         if m.system {
             chip(ui, &m.text, p.chip);
-            return;
+            return false;
         }
         let mine = m.sender == self.store.self_id;
         let is_sticker = m.media_kind.as_deref() == Some("sticker") && m.media_ref.is_some();
@@ -3464,6 +4299,7 @@ impl App {
         let layout = if mine { Layout::right_to_left(Align::Min) } else { Layout::left_to_right(Align::Min) };
         let side_pad = 14.0;
         let avatar_col = if !mine && is_group { 38.0 } else { 0.0 };
+        let mut pending_media = false;
 
         ui.with_layout(layout, |ui| {
             ui.add_space(side_pad);
@@ -3490,7 +4326,7 @@ impl App {
                     let imageish = matches!(m.media_kind.as_deref(), Some("photo" | "image" | "sticker" | "gif")) && m.media_ref.is_some();
                     // the "📷 Photo" / "🔗 Link" style label is only a stand-in until the picture or card is available
                     let has_text = !m.text.is_empty() && !((m.media_ref.is_some() || m.link.is_some()) && is_placeholder(&m.text));
-                    let time = hhmm(m.ts);
+                    let time = if m.pending { tr!("Đang gửi…", "Sending…").to_owned() } else { hhmm(m.ts) };
                     let status = mine.then_some(if m.pending { Icon::Pending } else { Icon::Check });
                     let time_col = if mine && !bare { p.time_out } else { p.secondary };
 
@@ -3498,16 +4334,16 @@ impl App {
                     // senses clicks, so these are resolved from its click position afterwards
                     let mut hits: Vec<(egui::Rect, Hit)> = Vec::new();
                     let mut quote_rect = None;
+                    let mut overlay_time_drawn = false;
                     let frame_resp = egui::Frame::new().fill(fill).corner_radius(cr).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
                         if !mine && is_group && meta.first {
                             ui.label(RichText::new(self.store.sender_name(&m.sender)).font(theme::semibold(ui, 13.0)).color(theme::avatar_color(&m.sender)));
                         }
                         if m.reply_text.is_some() || m.reply_id.is_some() {
                             let quote = m.reply_text.as_deref().unwrap_or(tr!("Tin nhắn được trích dẫn", "Quoted message"));
-                            let t: String = quote.chars().take(120).collect();
                             let r = egui::Frame::new().fill(p.accent.gamma_multiply(0.18)).corner_radius(CornerRadius::same(4)).inner_margin(Margin { left: 9, right: 6, top: 3, bottom: 3 }).show(ui, |ui| {
-                                let text = RichText::new(t).font(theme::body(ui, 12.5)).color(if mine { p.text_out } else { p.text });
-                                ui.add(egui::Label::new(text).selectable(false));
+                                draw_emoji_text(ui, preview_excerpt(quote, 120), theme::body(ui, 12.5),
+                                    if mine { p.text_out } else { p.text }, 14.0 * theme::text_scale(ui), false);
                             });
                             let rr = r.response.rect;
                             let bar = if mine { p.text_out } else { p.accent };
@@ -3522,7 +4358,12 @@ impl App {
                                 let width = ui.available_width().min(280.0);
                                 ui.set_max_width(width);
                                 if !l.image.is_empty() {
-                                    ui.add(egui::Image::new(media_uri(&l.image)).fit_to_original_size(1.0).max_size(Vec2::new(width, 170.0)).corner_radius(CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }));
+                                    let link_max = Vec2::new(width.max(1.0), 170.0);
+                                    let link_img = egui::Image::new(media_uri(&l.image)).fit_to_original_size(1.0).max_size(link_max).corner_radius(CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 });
+                                    if matches!(link_img.load_for_size(ui.ctx(), link_max), Ok(egui::load::TexturePoll::Pending { .. })) {
+                                        pending_media = true;
+                                    }
+                                    ui.add(link_img);
                                 }
                                 egui::Frame::new().inner_margin(Margin::symmetric(9, 6)).show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -3532,15 +4373,14 @@ impl App {
                                         ui.label(RichText::new(src.to_uppercase()).font(theme::body(ui, 10.5)).color(sub));
                                     }
                                     if !l.title.is_empty() {
-                                        ui.label(RichText::new(&l.title).font(theme::semibold(ui, 13.5)).color(fg));
+                                        draw_emoji_text(ui, &l.title, theme::semibold(ui, 13.5), fg, 15.0 * theme::text_scale(ui), false);
                                     }
                                     let desc = if !l.description.is_empty() { &l.description } else { &l.subtitle };
                                     if !desc.is_empty() {
-                                        let d: String = desc.chars().take(160).collect();
-                                        ui.label(RichText::new(d).font(theme::body(ui, 12.5)).color(sub));
+                                        draw_emoji_text(ui, preview_excerpt(desc, 160), theme::body(ui, 12.5), sub, 14.0 * theme::text_scale(ui), false);
                                     }
                                     if !l.url.is_empty() {
-                                        ui.add(egui::Label::new(RichText::new(&l.url).font(theme::body(ui, 11.5)).color(p.link).underline()).truncate());
+                                        ui.add(egui::Label::new(RichText::new(&l.url).font(theme::body(ui, 11.5)).color(if mine { p.text_out } else { p.link }).underline()).truncate());
                                     }
                                 });
                             });
@@ -3550,23 +4390,61 @@ impl App {
                         }
                         if let (Some(_), Some(r)) = (&m.media_kind, &m.media_ref) {
                             if imageish && !crate::cache::exists(r) {
-                                ui.label(RichText::new(tr!("Ảnh đã bị xóa khỏi bộ nhớ đệm", "This photo is no longer cached")).font(theme::body(ui, 12.5)).color(p.secondary));
+                                ui.label(RichText::new(tr!("Ảnh đã bị xóa khỏi bộ nhớ đệm", "This photo is no longer cached")).font(theme::body(ui, 12.5)).color(time_col));
                             } else if imageish {
                                 let limit = if is_sticker { Vec2::splat(120.0) } else { Vec2::new(280.0, 320.0) };
-                                let max_size = Vec2::new(limit.x.min(ui.available_width()), limit.y);
-                                let resp = ui.add(egui::Image::new(media_uri(r)).fit_to_original_size(1.0).max_size(max_size).corner_radius(CornerRadius::same(if is_sticker { 0 } else { 10 })).sense(Sense::click()));
-                                if !has_text && !is_sticker {
-                                    let galley = ui.painter().layout_no_wrap(time.clone(), theme::body(ui, 11.0), Color32::WHITE);
-                                    let width = galley.size().x + if status.is_some() { 15.0 } else { 0.0 };
-                                    let pill = egui::Rect::from_min_size(
-                                        resp.rect.right_bottom() - Vec2::new(width + 14.0, galley.size().y + 8.0),
-                                        Vec2::new(width + 10.0, galley.size().y + 4.0),
-                                    );
-                                    ui.painter().rect_filled(pill, CornerRadius::same(9), Color32::from_black_alpha(120));
-                                    paint_message_time(ui, pill.min + Vec2::new(5.0, 2.0), galley, Color32::WHITE, status);
-                                }
-                                if !is_sticker {
-                                    hits.push((resp.rect, Hit::Image(m.id.clone())));
+                                let max_size = Vec2::new(limit.x.min(ui.available_width()).max(1.0), limit.y);
+                                let corner = CornerRadius::same(if is_sticker { 0 } else { 10 });
+                                let image = egui::Image::new(media_uri(r)).fit_to_original_size(1.0).max_size(max_size).corner_radius(corner);
+                                match image.load_for_size(ui.ctx(), max_size) {
+                                    Ok(egui::load::TexturePoll::Ready { texture }) => {
+                                        let size = fit_within(texture.size, max_size);
+                                        let (img_rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                                        egui::Image::from_texture(texture).maintain_aspect_ratio(false).corner_radius(corner).paint_at(ui, img_rect);
+                                        if !has_text && !is_sticker {
+                                            let galley = ui.painter().layout_no_wrap(time.clone(), theme::body(ui, 11.0), Color32::WHITE);
+                                            let width = galley.size().x + if status.is_some() { 15.0 } else { 0.0 };
+                                            if img_rect.width() >= width + 18.0 && img_rect.height() >= galley.size().y + 12.0 {
+                                                let pill = egui::Rect::from_min_size(
+                                                    img_rect.right_bottom() - Vec2::new(width + 14.0, galley.size().y + 8.0),
+                                                    Vec2::new(width + 10.0, galley.size().y + 4.0),
+                                                );
+                                                ui.painter().rect_filled(pill, CornerRadius::same(9), Color32::from_black_alpha(120));
+                                                paint_message_time(ui, pill.min + Vec2::new(5.0, 2.0), galley, Color32::WHITE, status);
+                                                overlay_time_drawn = true;
+                                            }
+                                        }
+                                        if !is_sticker {
+                                            hits.push((resp.rect, Hit::Image(m.id.clone())));
+                                        }
+                                    }
+                                    Ok(egui::load::TexturePoll::Pending { size }) => {
+                                        pending_media = true;
+                                        let placeholder = size
+                                            .map(|s| fit_within(s, max_size))
+                                            .unwrap_or_else(|| if is_sticker { Vec2::splat(120.0_f32.min(max_size.x)) } else { Vec2::new(200.0_f32.min(max_size.x), 150.0) });
+                                        let (img_rect, _) = ui.allocate_exact_size(placeholder, Sense::hover());
+                                        if !is_sticker {
+                                            ui.painter().rect_filled(img_rect, corner, Color32::from_black_alpha(38));
+                                        }
+                                        ui.put(egui::Rect::from_center_size(img_rect.center(), Vec2::splat(20.0)), egui::Spinner::new().size(18.0));
+                                        if !has_text && !is_sticker {
+                                            let galley = ui.painter().layout_no_wrap(time.clone(), theme::body(ui, 11.0), Color32::WHITE);
+                                            let width = galley.size().x + if status.is_some() { 15.0 } else { 0.0 };
+                                            if img_rect.width() >= width + 18.0 && img_rect.height() >= galley.size().y + 12.0 {
+                                                let pill = egui::Rect::from_min_size(
+                                                    img_rect.right_bottom() - Vec2::new(width + 14.0, galley.size().y + 8.0),
+                                                    Vec2::new(width + 10.0, galley.size().y + 4.0),
+                                                );
+                                                ui.painter().rect_filled(pill, CornerRadius::same(9), Color32::from_black_alpha(120));
+                                                paint_message_time(ui, pill.min + Vec2::new(5.0, 2.0), galley, Color32::WHITE, status);
+                                                overlay_time_drawn = true;
+                                            }
+                                        }
+                                    }
+                                    Err(_) => {
+                                        ui.label(RichText::new(tr!("Không tải được ảnh", "Could not load image")).font(theme::body(ui, 12.5)).color(time_col));
+                                    }
                                 }
                             } else if let Some(kind) = &m.media_kind {
                                 let label = match kind.as_str() {
@@ -3575,7 +4453,7 @@ impl App {
                                     _ => tr!("Lưu tệp…", "Save file…"),
                                 };
                                 if !crate::cache::exists(r) {
-                                    ui.label(RichText::new(tr!("Tệp đã bị xóa khỏi bộ nhớ đệm", "This file is no longer cached")).font(theme::body(ui, 12.5)).color(p.secondary));
+                                    ui.label(RichText::new(tr!("Tệp đã bị xóa khỏi bộ nhớ đệm", "This file is no longer cached")).font(theme::body(ui, 12.5)).color(time_col));
                                 } else {
                                     let b = ui.button(label);
                                     hits.push((b.rect, if matches!(kind.as_str(), "video" | "audio") { Hit::Play(r.clone()) } else { Hit::File(r.clone()) }));
@@ -3585,26 +4463,10 @@ impl App {
                         if has_text {
                             let text = if m.text == "💟 Sticker" { "Sticker" } else { &m.text };
                             let fg = if mine && !bare { p.text_out } else { p.text };
-                            if crate::emoji::contains_emoji(text) {
-                                let size = if emoji_big { 40.0 } else { 19.0 };
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
-                                    for seg in crate::emoji::split(text) {
-                                        match seg {
-                                            crate::emoji::Seg::Text(t) => {
-                                                ui.label(RichText::new(t).font(theme::body(ui, 14.5)).color(fg));
-                                            }
-                                            crate::emoji::Seg::Emoji(e) => {
-                                                ui.add(egui::Image::new(crate::emoji::uri(e)).fit_to_exact_size(Vec2::splat(size)).alt_text(e.to_string()));
-                                            }
-                                        }
-                                    }
-                                });
-                            } else {
-                                ui.add(egui::Label::new(RichText::new(text).font(theme::body(ui, 14.5)).color(fg)).wrap());
-                            }
+                            let size = if emoji_big { 40.0 } else { 19.0 };
+                            draw_emoji_text(ui, text, theme::body(ui, 14.5), fg, size, ui.style().interaction.selectable_labels);
                         }
-                        if has_text || !imageish || is_sticker {
+                        if !overlay_time_drawn {
                             let galley = ui.painter().layout_no_wrap(time.clone(), theme::body(ui, 11.0), time_col);
                             let width = galley.size().x + if status.is_some() { 15.0 } else { 0.0 };
                             let (rect, _) = ui.allocate_exact_size(Vec2::new(width, galley.size().y.max(12.0)), Sense::hover());
@@ -3702,10 +4564,18 @@ impl App {
                             }
                         }
                     }
-                    if resp.double_clicked() {
+                    if !m.pending && resp.double_clicked() {
                         actions.push(Action::StartReply { id: m.id.clone(), text: m.text.clone(), sender: m.sender.clone() });
                     }
                     resp.context_menu(|ui| {
+                        if m.pending {
+                            ui.label(tr!("Đang gửi…", "Sending…"));
+                            if ui.button(tr!("Sao chép", "Copy")).clicked() {
+                                ui.ctx().copy_text(m.text.clone());
+                                ui.close_menu();
+                            }
+                            return;
+                        }
                         ui.horizontal(|ui| {
                             for e in REACTIONS {
                                 let pic = egui::Image::new(crate::emoji::uri(e)).fit_to_exact_size(Vec2::splat(24.0)).alt_text(e.to_string());
@@ -3754,6 +4624,7 @@ impl App {
                 avatar(&mut child, self.store.avatars.get(&m.sender).map(|s| s.as_str()), &name, &m.sender, 30.0);
             }
         });
+        pending_media
     }
 }
 
@@ -3778,7 +4649,14 @@ impl eframe::App for App {
                 }
             }
         }
+        self.pump_session_verification();
         self.pump_events();
+        if self.memory_checked.elapsed() >= Duration::from_secs(5) {
+            cache::trim_image_memory(ctx);
+            self.store.release_inactive_history(self.selected.as_deref());
+            self.memory_checked = Instant::now();
+        }
+        ctx.request_repaint_after(Duration::from_secs(5));
         self.store.expire_typing(Instant::now());
         self.pump_login();
         self.pump_image_copy();
@@ -3837,16 +4715,6 @@ impl eframe::App for App {
         if let Some(th) = self.selected.clone() {
             if th.starts_with("e:") && !self.repaired.contains(&th) {
                 self.repair_media(&th);
-            }
-        }
-
-        // a message that failed to send goes back into the box so nothing typed is lost
-        for tag in std::mem::take(&mut self.store.failed_sends) {
-            if let Some(text) = self.sent_texts.remove(&tag) {
-                if self.input.trim().is_empty() {
-                    self.input = text;
-                    self.focus_input = true;
-                }
             }
         }
 
@@ -3921,14 +4789,14 @@ impl eframe::App for App {
         if focused && !self.reauth_required {
             if let Some(th) = self.selected.clone() {
                 let latest_in = self.latest_incoming_id(&th);
-                let new_in_msg = !latest_in.is_empty() && self.last_read_msg_id.get(&th) != Some(&latest_in);
+                let new_in_msg = th.starts_with("e:") && !latest_in.is_empty() && self.last_read_msg_id.get(&th) != Some(&latest_in);
                 let needs_read = self
                     .store
                     .threads
                     .get(&th)
                     .map(|t| {
                         t.unread
-                            || (self.store.ready && (t.read_up_to > t.synced_read_up_to + 999.0 || t.last_activity > t.synced_read_up_to + 999.0 || new_in_msg))
+                            || (self.store.ready && (t.read_up_to > t.synced_read_up_to || t.last_activity > t.synced_read_up_to || new_in_msg))
                     })
                     .unwrap_or(false);
                 if needs_read {
@@ -3939,17 +4807,30 @@ impl eframe::App for App {
 
         // Sync any threads that were already read locally while offline/connecting (or before closing the app)
         // so Facebook's server watermark catches up and never resurrects them as unread on next start.
-        if self.store.ready && self.backend.is_some() && self.backend_started.elapsed() > Duration::from_secs(5) {
+        if self.store.ready && self.backend.is_some() && !self.reauth_required {
+            let now = Instant::now();
+            let retries: Vec<String> = self.read_receipts.iter()
+                .filter(|(_, receipt)| receipt.request_id.is_none()
+                    && receipt.failures < READ_ATTEMPT_LIMIT
+                    && receipt.retry_at.is_none_or(|at| at <= now))
+                .map(|(thread, _)| self.store.canonical_thread(thread))
+                .collect();
+            for thread in retries {
+                self.sync_read_receipt(&thread);
+            }
+        }
+        if self.store.ready && self.backend.is_some() && !self.reauth_required && self.backend_started.elapsed() > Duration::from_secs(5) {
             let unsynced: Vec<String> = self
                 .store
                 .threads
                 .values()
-                .filter(|t| !t.unread && t.read_up_to > 0.0 && t.read_up_to > t.synced_read_up_to + 999.0)
+                .filter(|t| !t.unread && t.read_up_to > t.synced_read_up_to)
+                .filter(|t| !self.read_receipts.keys().any(|key| self.store.canonical_thread(key) == t.id))
                 .map(|t| t.id.clone())
                 .take(5)
                 .collect();
             for th in unsynced {
-                self.mark_read(&th);
+                self.sync_read_receipt(&th);
             }
         }
 
@@ -4044,5 +4925,393 @@ mod mention_tests {
         // Email address must NOT trigger @mention popup
         let email = "mail abc@gmail.com";
         assert!(active_mention_query(email, email.chars().count()).is_none());
+    }
+
+    #[test]
+    fn center_square_uv_crops_rectangular_avatars_without_stretching() {
+        let wide = center_square_uv(Vec2::new(200.0, 100.0));
+        assert!((wide.min.x - 0.25).abs() < 1e-5 && (wide.max.x - 0.75).abs() < 1e-5);
+        assert_eq!((wide.min.y, wide.max.y), (0.0, 1.0));
+
+        let tall = center_square_uv(Vec2::new(100.0, 400.0));
+        assert_eq!((tall.min.x, tall.max.x), (0.0, 1.0));
+        assert!((tall.min.y - 0.375).abs() < 1e-5 && (tall.max.y - 0.625).abs() < 1e-5);
+    }
+
+    #[test]
+    fn reply_preview_leaves_room_for_the_input_and_chat() {
+        for (width, height, scale) in [(680.0, 720.0, 1.0), (320.0, 480.0, 1.4)] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            theme::set_text_scale(&ctx, scale);
+            let app = test_app(ctx.clone(), Store::default());
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, height));
+            let mut row_height = 0.0;
+            for _ in 0..3 {
+                let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::TopBottomPanel::bottom("reply_test").show_inside(ui, |ui| {
+                            let top = ui.next_widget_position().y;
+                            app.compose_bar(ui, theme::palette(true), "Trả lời Long", "Nội dung được trích dẫn 👍\n".repeat(8).as_str(), &mut Vec::new());
+                            row_height = ui.next_widget_position().y - top;
+                            ui.text_edit_singleline(&mut String::new());
+                        });
+                    });
+                });
+            }
+            assert!(row_height < 60.0 * scale, "reply preview took {row_height} points");
+        }
+    }
+
+    #[test]
+    fn outgoing_emoji_bubbles_stay_compact_and_left_to_right() {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let mut frame_rect = egui::Rect::NOTHING;
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_max_width(500.0);
+                ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                    let resp = egui::Frame::new().inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+                        draw_emoji_text(ui, "Ok nhé 👍", FontId::proportional(14.5), Color32::WHITE, 19.0, true);
+                    });
+                    frame_rect = resp.response.rect;
+                });
+            });
+        });
+        // Must hug the right edge tightly rather than blowing up to the full 500px max width.
+        assert!(frame_rect.width() < 200.0, "expected compact outgoing bubble width, got {}", frame_rect.width());
+        assert!(frame_rect.right() > 480.0, "expected outgoing bubble aligned to right edge, got {:?}", frame_rect);
+    }
+
+    fn test_app(ctx: egui::Context, store: Store) -> App {
+        let (pick_tx, pick_rx) = channel();
+        App {
+            ctx: ctx.clone(),
+            store,
+            backend: None,
+            screen: Screen::Main,
+            cookies: None,
+            paste: String::new(),
+            login_status: String::new(),
+            login_rx: None,
+            pending_session: None,
+            reauth_required: false,
+            selected: Some("t_test".into()),
+            input: String::new(),
+            reply: None,
+            editing: None,
+            search: String::new(),
+            tag: 0,
+            last_toast: Instant::now(),
+            reconnect_at: None,
+            pick_tx,
+            pick_rx,
+            image_copy_rx: None,
+            image_copy_feedback: None,
+            requested: HashSet::new(),
+            resolved_avatars: Default::default(),
+            avatar_attempts: Default::default(),
+            focus_input: false,
+            pin: String::new(),
+            history_asked: false,
+            open_history_sync: Default::default(),
+            older_loading: Default::default(),
+            older_history_cursors: Default::default(),
+            top_scrolls: 0,
+            last_top_scroll: None,
+            was_at_chat_top: false,
+            next_inbox_history_check: Instant::now(),
+            inbox_history_attempts: Default::default(),
+            history_anchor: None,
+            scroll_to_message: None,
+            quote_highlight: None,
+            pending_quote: None,
+            more_threads_asked: false,
+            backend_started: Instant::now(),
+            dark: true,
+            scroll_bottom: false,
+            seen_len: 0,
+            repaired: HashSet::new(),
+            viewer: None,
+            tab: Tab::Chats,
+            emoji_open: false,
+            sticker_open: false,
+            retry: 0,
+            last_title: String::new(),
+            settings_open: false,
+            text_scale: 100,
+            cache_mb: 128,
+            cache_used: 0,
+            cache_checked: Instant::now(),
+            memory_checked: Instant::now(),
+            autostart: false,
+            send_drafts: Default::default(),
+            pending_since: None,
+            row_heights: Default::default(),
+            last_read_msg_id: Default::default(),
+            read_receipts: Default::default(),
+            read_request_id: 0,
+            stuck_bottom: Default::default(),
+            search_hits: Vec::new(),
+            search_for: String::new(),
+            outgoing: None,
+            #[cfg(windows)]
+            paste_down: false,
+            #[cfg(target_os = "macos")]
+            paste_monitor: None,
+            tray: None,
+            #[cfg(windows)]
+            hwnd: None,
+            tray_on: false,
+            sidebar_w: 330.0,
+            unread_only: false,
+            unread_list_members: HashSet::new(),
+            mention_idx: 0,
+            mention_at: None,
+            mention_dismissed_at: None,
+            draft_mentions: Vec::new(),
+            composer_menu: None,
+        }
+    }
+
+    #[test]
+    fn rejected_account_switch_preserves_the_saved_account_and_history() {
+        let db = Db::open_memory().unwrap();
+        db.set_account("123").unwrap();
+        let mut app = test_app(egui::Context::default(), Store::with_db(Some(db)));
+        app.screen = Screen::Login;
+        app.store.apply(&json!({
+            "type": "message",
+            "thread": "456",
+            "id": "saved-message",
+            "text": "Saved under the prior account",
+            "sender": "789",
+            "ts": 1700000000000_i64
+        }));
+        app.paste = "c_user=456; xs=invalid".into();
+
+        app.report_verification_failure(true, true);
+        let db = app.store.db.as_ref().unwrap();
+        assert_eq!(db.account().unwrap().as_deref(), Some("123"));
+        assert!(db.has_account_data().unwrap());
+        assert_eq!(db.search_messages("Saved under", 1)[0].0, "456");
+        assert!(app.cookies.is_none());
+        assert!(app.backend.is_none());
+        assert!(app.screen == Screen::Login);
+    }
+
+    #[test]
+    fn account_switch_preserves_history_when_credential_storage_fails() {
+        let db = Db::open_memory().unwrap();
+        db.set_account("123").unwrap();
+        db.save_thread(&Thread { id: "old-chat".into(), ..Default::default() });
+        let mut app = test_app(egui::Context::default(), Store::with_db(Some(db)));
+
+        assert!(!app.prepare_verified_storage(Some("c_user=456; xs=verified"), "456", true, |_| false));
+        let db = app.store.db.as_ref().unwrap();
+        assert_eq!(db.account().unwrap().as_deref(), Some("123"));
+        assert!(db.has_account_data().unwrap());
+        assert!(app.store.threads.contains_key("old-chat"));
+    }
+
+    #[test]
+    fn account_cleanup_removes_the_roaming_history_device_and_encryption_state() {
+        let temp = std::env::temp_dir().join(format!("russenger-account-test-{}-{}", std::process::id(), now_ms()));
+        let roaming = temp.join("AppData").join("Roaming").join("Relay");
+        std::fs::create_dir_all(roaming.join("media")).unwrap();
+        for name in HELPER_ACCOUNT_FILES {
+            std::fs::write(roaming.join(name), b"prior account keys").unwrap();
+        }
+        std::fs::write(roaming.join("media").join("saved-image"), b"old image").unwrap();
+        std::fs::write(roaming.join("unrelated.txt"), b"keep").unwrap();
+
+        clear_helper_account_data(&roaming).unwrap();
+        clear_helper_account_data(&roaming).unwrap();
+        assert!(!roaming.join("history-device.json").exists());
+        assert!(!roaming.join("wadevice.db").exists());
+        assert!(!roaming.join("wadevice.db-wal").exists());
+        assert!(!roaming.join("wadevice.db-shm").exists());
+        assert!(!roaming.join("wadevice.db-journal").exists());
+        assert!(!roaming.join("media").exists());
+        assert!(roaming.join("unrelated.txt").exists());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn failed_drafts_wait_for_the_original_chat_and_preserve_the_active_draft() {
+        let mut app = test_app(egui::Context::default(), demo_store());
+        app.selected = Some("100".into());
+        app.input = "Unrelated draft".into();
+        for (seq, text) in [(1, "First @Joe"), (2, "Second")] {
+            app.send_drafts.pending.insert(seq, PendingSend {
+                thread: "123".into(),
+                tag: format!("send-{seq}"),
+                draft: Draft {
+                    text: text.into(),
+                    reply: Some(("quoted".into(), "Quote".into(), "joe".into())),
+                    mentions: vec![("joe".into(), "Joe".into(), false)],
+                    ..Default::default()
+                },
+            });
+        }
+        app.store.merge_thread("123", "e:123");
+        app.finish_send("send-1", false);
+        app.recover_interrupted_sends();
+        assert_eq!(app.input, "Unrelated draft");
+        assert_eq!(app.send_drafts.failed.len(), 2);
+
+        app.handle(Action::Select("e:123".into()));
+        assert_eq!(app.input, "First @Joe");
+        assert_eq!(app.reply.as_ref().unwrap().0, "quoted");
+        assert_eq!(app.draft_mentions.len(), 1);
+        app.restore_failed_draft();
+        assert_eq!(app.input, "First @Joe");
+
+        app.take_draft();
+        app.handle(Action::RestoreFailedDraft);
+        assert_eq!(app.input, "Second");
+        assert!(app.send_drafts.failed.is_empty());
+        app.handle(Action::Select("100".into()));
+        assert_eq!(app.input, "Unrelated draft");
+    }
+
+    #[test]
+    fn sending_when_helper_is_unavailable_preserves_the_composer() {
+        let mut app = test_app(egui::Context::default(), demo_store());
+        app.store.ready = true;
+        app.input = "  Keep my draft @Joe ".into();
+        app.reply = Some(("quoted".into(), "Quote".into(), "joe".into()));
+        app.draft_mentions = vec![("joe".into(), "Joe".into(), false)];
+
+        app.do_send();
+        assert_eq!(app.input, "  Keep my draft @Joe ");
+        assert_eq!(app.reply.as_ref().unwrap().0, "quoted");
+        assert_eq!(app.draft_mentions.len(), 1);
+        assert!(app.send_drafts.pending.is_empty());
+        assert!(app.store.last_error.is_some());
+    }
+
+    #[test]
+    fn cached_page_preserves_remote_cursor_after_backend_exit() {
+        let mut store = Store::with_db(Some(crate::db::Db::open_memory().unwrap()));
+        let recent = now_ms() as f64;
+        store.apply(&json!({"type": "message", "id": "recent#1", "thread": "t_test", "ts": recent}));
+        store.apply(&json!({"type": "message", "id": "older", "thread": "t_test", "ts": recent - 30.0 * DAY_MS}));
+        store.ensure_loaded("t_test");
+        store.ready = true;
+        store.exited = true;
+        let mut app = test_app(egui::Context::default(), store);
+        app.older_loading.insert("t_test".into());
+
+        app.handle(Action::LoadEarlier);
+
+        assert_eq!(app.store.oldest_loaded_message("t_test").unwrap().id, "older");
+        assert!(!app.store.has_cached_earlier("t_test"));
+        let cursor = &app.older_history_cursors["t_test"];
+        assert_eq!(cursor.open_id, "recent");
+        assert_eq!(cursor.open_ts, recent as i64);
+        assert_eq!(cursor.encrypted_before, recent as i64 + 999);
+        assert_eq!(app.history_anchor.unwrap().1, "recent#1");
+    }
+
+    #[test]
+    fn read_sync_advances_only_for_the_active_successful_acknowledgment() {
+        let mut app = test_app(egui::Context::default(), Store::with_db(None));
+        app.store.threads.insert("e:123".into(), Thread {
+            id: "e:123".into(),
+            unread: true,
+            last_activity: 11000.0,
+            ..Default::default()
+        });
+        app.mark_read("e:123");
+        assert!(!app.store.threads["e:123"].unread);
+        assert_eq!(app.store.threads["e:123"].read_up_to, 11000.0);
+        assert_eq!(app.store.threads["e:123"].synced_read_up_to, 0.0);
+
+        app.read_receipts.insert("e:123".into(), ReadReceipt {
+            request_id: Some(1), target_ts: 10000.0, last_id: "seen".into(),
+            messages: vec![("seen".into(), "sender".into())],
+            retry_at: None, failures: 0,
+        });
+        app.finish_read_receipt(&json!({"requestId":1,"ok":false}));
+        assert!(app.read_receipts["e:123"].retry_at.unwrap() > Instant::now());
+        assert_eq!(app.read_receipts["e:123"].messages, [("seen".into(), "sender".into())]);
+        app.finish_read_receipt(&json!({"requestId":1,"ok":true}));
+        assert_eq!(app.store.threads["e:123"].synced_read_up_to, 0.0);
+        assert!(app.last_read_msg_id.is_empty());
+        for _ in 1..READ_ATTEMPT_LIMIT {
+            app.schedule_read_retry("e:123");
+        }
+        assert_eq!(app.read_receipts["e:123"].failures, READ_ATTEMPT_LIMIT);
+        assert!(app.read_receipts["e:123"].retry_at.is_none());
+        app.reset_read_backoff(true);
+        assert_eq!(app.read_receipts["e:123"].failures, 0);
+
+        app.read_receipts.get_mut("e:123").unwrap().request_id = Some(2);
+        app.finish_read_receipt(&json!({"requestId":2,"ok":true}));
+        assert_eq!(app.last_read_msg_id["e:123"], "seen");
+        assert_eq!(app.store.threads["e:123"].synced_read_up_to, 10000.0);
+        assert_eq!(app.store.threads["e:123"].read_up_to, 11000.0);
+        assert!(app.read_receipts.is_empty());
+    }
+
+    #[test]
+    fn outgoing_reply_and_unloaded_photo_bubbles_do_not_glitch_bounds() {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        crate::cache::init(&ctx, 128);
+        theme::apply(&ctx, true);
+
+        let mut store = demo_store();
+        // Add an outgoing reply with emoji quote and an outgoing photo whose texture is still pending.
+        let mut reply_msg = Message {
+            id: "rep1".into(),
+            sender: "me".into(),
+            text: "Cảm ơn 👍".into(),
+            ts: 1_700_000_000_000.0,
+            reply_id: Some("a5".into()),
+            reply_text: Some("Đẹp ghê 😄".into()),
+            ..Default::default()
+        };
+        let photo_msg = Message {
+            id: "ph1".into(),
+            sender: "me".into(),
+            text: String::new(),
+            ts: 1_700_000_005_000.0,
+            media_kind: Some("image".into()),
+            media_ref: Some("https://example.invalid/pending-photo.jpg".into()),
+            ..Default::default()
+        };
+        store.messages.insert("t_test".into(), vec![reply_msg.clone(), photo_msg.clone()]);
+
+        let app = test_app(ctx.clone(), store);
+
+        let mut reply_height = 0.0;
+        let mut photo_height = 0.0;
+        let mut photo_pending = false;
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 700.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let p = theme::palette(true);
+                let mut actions = Vec::new();
+                let meta = RowMeta { first: true, last: true, new_day: false };
+                let top1 = ui.cursor().top();
+                let _ = app.draw_message(ui, p, "t_test", &mut reply_msg, &meta, 520.0, false, &mut actions);
+                reply_height = ui.cursor().top() - top1;
+                let top2 = ui.cursor().top();
+                photo_pending = app.draw_message(ui, p, "t_test", &photo_msg, &meta, 520.0, false, &mut actions);
+                photo_height = ui.cursor().top() - top2;
+            });
+        });
+
+        assert!(reply_height > 36.0 && reply_height < 140.0, "unexpected reply height {reply_height}");
+        assert!(photo_pending, "pending remote image must report pending_media = true");
+        assert!(photo_height >= 150.0, "pending photo must reserve placeholder height instead of collapsing, got {photo_height}");
     }
 }

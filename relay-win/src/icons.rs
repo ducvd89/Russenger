@@ -28,11 +28,14 @@ pub fn paint(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32) {
     let line = |points: &[(f32, f32)]| {
         painter.add(Shape::line(points.iter().map(|&(x, y)| point(x, y)).collect(), stroke));
     };
+    let closed_line = |points: &[(f32, f32)]| {
+        painter.add(Shape::closed_line(points.iter().map(|&(x, y)| point(x, y)).collect(), stroke));
+    };
     let box_outline = |x1, y1, x2, y2, rounding| {
         painter.rect_stroke(bounds(x1, y1, x2, y2), CornerRadius::same(rounding), stroke, StrokeKind::Middle);
     };
     match icon {
-        Icon::Chat => line(&[(3., 4.), (21., 4.), (21., 17.), (10., 17.), (5., 21.), (5., 17.), (3., 17.), (3., 4.)]),
+        Icon::Chat => closed_line(&[(3., 4.), (21., 4.), (21., 17.), (10., 17.), (5., 21.), (5., 17.), (3., 17.)]),
         Icon::Bag => {
             box_outline(4., 7., 20., 21., 2);
             line(&[(8., 8.), (8., 5.), (10., 3.), (14., 3.), (16., 5.), (16., 8.)]);
@@ -63,7 +66,7 @@ pub fn paint(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32) {
             box_outline(3., 6., 15., 18., 2);
             line(&[(15., 10.), (21., 6.5), (21., 17.5), (15., 14.)]);
         }
-        Icon::Phone => line(&[
+        Icon::Phone => closed_line(&[
             (5., 3.),
             (9., 7.),
             (7., 10.),
@@ -74,7 +77,6 @@ pub fn paint(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32) {
             (12., 20.),
             (5., 13.),
             (2., 7.),
-            (5., 3.),
         ]),
         Icon::Attachment => line(&[
             (7., 13.), (14., 6.), (15.5, 5.4), (17., 6.), (17.6, 7.5), (17., 9.),
@@ -97,7 +99,7 @@ pub fn paint(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32) {
             line(&[(8., 13.), (9.5, 14.2), (11., 14.7)]);
         }
         Icon::Send => {
-            line(&[(3., 4.), (21., 12.), (3., 20.), (7., 12.), (3., 4.)]);
+            closed_line(&[(3., 4.), (21., 12.), (3., 20.), (7., 12.)]);
             line(&[(7., 12.), (16., 12.)]);
         }
         Icon::Check => line(&[(4., 12.), (9., 17.), (20., 6.)]),
