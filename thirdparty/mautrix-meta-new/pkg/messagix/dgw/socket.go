@@ -41,6 +41,7 @@ type SocketOptions struct {
 	GetCookies     func() string
 	OnConnect      func(context.Context, func(error)) error
 	Origin         string
+	GetOrigin      func() string
 	WSURL          string
 	DialOpts       websocket.DialOptions
 	HTTPStream     *HTTPStreamOptions
@@ -517,7 +518,13 @@ func (s *Socket) getConnHeaders() http.Header {
 
 	h.Set("cookie", s.GetCookies())
 	h.Set("user-agent", useragent.UserAgent)
-	h.Set("origin", s.Origin)
+	origin := s.Origin
+	if s.GetOrigin != nil {
+		if dynamicOrigin := s.GetOrigin(); dynamicOrigin != "" {
+			origin = dynamicOrigin
+		}
+	}
+	h.Set("origin", origin)
 	h.Set("sec-fetch-dest", "empty")
 	h.Set("sec-fetch-mode", "websocket")
 	h.Set("sec-fetch-site", "same-site")

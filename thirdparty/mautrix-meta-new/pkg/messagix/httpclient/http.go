@@ -459,6 +459,32 @@ func IsPermanentRequestError(err error) bool {
 		errors.Is(err, ErrTooManyRedirects)
 }
 
+func metaCookieRoot(host string) string {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	for _, root := range []string{
+		"facebook.com",
+		"messenger.com",
+		"instagram.com",
+		"facebookwkhpilnemxj7asaniu7vnjjbiltxjqhye3mhbshg7kx5tfyd.onion",
+	} {
+		if host == root || strings.HasSuffix(host, "."+root) {
+			return root
+		}
+	}
+	return ""
+}
+
+func sameMetaCookieSite(initial, dest *url.URL) bool {
+	if initial == nil || dest == nil {
+		return false
+	}
+	if !strings.EqualFold(initial.Scheme, "https") || !strings.EqualFold(dest.Scheme, "https") {
+		return false
+	}
+	root := metaCookieRoot(initial.Hostname())
+	return root != "" && root == metaCookieRoot(dest.Hostname())
+}
+
 func (c *HTTPClient) checkHTTPRedirect(req *http.Request, via []*http.Request) error {
 	if req.Response == nil {
 		return nil
@@ -503,6 +529,21 @@ func (c *HTTPClient) checkHTTPRedirect(req *http.Request, via []*http.Request) e
 	}
 	if req.URL.Path == "/login.php" {
 		return fmt.Errorf("%w to %s", ErrTokenInvalidatedRedirect, req.URL.String())
+	}
+	// Go's net/http strips Cookie on cross-subdomain redirects (e.g. www.facebook.com -> web.facebook.com)
+	// because sibling subdomains do not match isDomainOrSubdomain. Keep first-party Meta session cookies
+	// across sibling hosts on the same Meta site so Facebook's regional web.facebook.com redirect stays signed in.
+	if len(via) > 0 && sameMetaCookieSite(via[0].URL, req.URL) {
+		if jar := c.parent.GetCookies(); jar != nil {
+			jar.UpdateFromResponse(req.Response)
+			if via[0].Header.Get("Cookie") != "" {
+				if cookieStr := jar.String(); cookieStr != "" {
+					req.Header.Set("Cookie", cookieStr)
+				}
+			}
+		} else if cookieStr := via[0].Header.Get("Cookie"); cookieStr != "" && req.Header.Get("Cookie") == "" {
+			req.Header.Set("Cookie", cookieStr)
+		}
 	}
 	return nil
 }
@@ -666,6 +707,11 @@ func (c *HTTPClient) fetchPageData(ctx context.Context, page string) ([]byte, er
 	})
 	if response != nil {
 		c.parent.GetCookies().UpdateFromResponse(response)
+		if err == nil && response.Request != nil && response.Request.URL != nil {
+			if updater, ok := c.parent.(interface{ SetFacebookWebHost(string) }); ok {
+				updater.SetFacebookWebHost(response.Request.URL.Hostname())
+			}
+		}
 		if err != nil && c.LogRedactedLoginResponses {
 			evt := c.log.Debug().
 				Str("url", page).

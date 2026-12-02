@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -57,8 +59,9 @@ type Client struct {
 
 	device *store.Device
 
-	endpoints  map[string]string
-	nextTaskID atomic.Int64
+	endpointsLock sync.RWMutex
+	endpoints     map[string]string
+	nextTaskID    atomic.Int64
 
 	catRefreshLock         sync.Mutex
 	unnecessaryCATRequests int
@@ -97,6 +100,9 @@ func NewClient(cookies *cookies.Cookies, logger zerolog.Logger, cfg *Config) *Cl
 		},
 		OnConnect: cli.onSocketConnect,
 		Origin:    cli.GetEndpoint("base_url"),
+		GetOrigin: func() string {
+			return cli.GetEndpoint("base_url")
+		},
 		WSURL:     cli.GetEndpoint("dgw_lightspeed"),
 		DialOpts:  *cli.http.GetWebsocketDialer(),
 		Log:       logger.With().Str("socket", "main").Logger(),
@@ -227,7 +233,9 @@ func (c *Client) configurePlatformClient() {
 		c.MessengerLite = &MessengerLiteMethods{client: c}
 	}
 
-	c.endpoints = selectedEndpoints
+	c.endpointsLock.Lock()
+	c.endpoints = maps.Clone(selectedEndpoints)
+	c.endpointsLock.Unlock()
 }
 
 func (c *Client) SetEventHandler(handler EventHandler) {
@@ -334,10 +342,39 @@ func (c *Client) IsConnected() bool {
 }
 
 func (c *Client) GetEndpoint(name string) string {
-	if endpoint, ok := c.endpoints[name]; ok {
+	c.endpointsLock.RLock()
+	endpoint, ok := c.endpoints[name]
+	c.endpointsLock.RUnlock()
+	if ok {
 		return endpoint
 	}
 	panic(fmt.Sprintf("messagix-client: endpoint %s not found", name))
+}
+
+func (c *Client) SetFacebookWebHost(host string) {
+	if c == nil || c.Platform != types.Facebook {
+		return
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host != "www.facebook.com" && host != "web.facebook.com" {
+		return
+	}
+	c.endpointsLock.Lock()
+	defer c.endpointsLock.Unlock()
+	if c.endpoints == nil || c.endpoints["host"] == host {
+		return
+	}
+	baseURL := "https://" + host
+	updated := maps.Clone(c.endpoints)
+	updated["host"] = host
+	updated["base_url"] = baseURL
+	updated["messages"] = baseURL + "/messages"
+	updated["thread"] = baseURL + "/messages/t/"
+	updated["cookie_consent"] = baseURL + "/cookie/consent/"
+	updated["graphql"] = baseURL + "/api/graphql/"
+	updated["media_upload"] = baseURL + "/ajax/mercury/upload.php?"
+	updated["web_push"] = baseURL + "/push/register/service_worker/"
+	c.endpoints = updated
 }
 
 func (c *Client) IsAuthenticated() bool {
