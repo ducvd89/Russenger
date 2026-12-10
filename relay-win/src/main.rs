@@ -144,8 +144,12 @@ fn main() -> eframe::Result {
         }
         // register the toast identity at every start, long before the first notification
         notify::register_app_id();
-        notify::ensure_shortcut();
-        notify::register_protocol();
+        // a demo run (screenshots, tests) must not repoint the Start menu shortcut and the
+        // russenger:// handler at whichever build happens to be running
+        if !args.iter().any(|a| a.starts_with("--demo")) {
+            notify::ensure_shortcut();
+            notify::register_protocol();
+        }
         // started by a click on a toast: queue the chat to open, then fall through to the
         // single-instance check, which hands it to the running window
         if args.len() == 2 {

@@ -710,8 +710,34 @@ pub fn decode_image(bytes: &[u8]) -> Result<image::RgbaImage, String> {
 
 /// What to give the player: the cached file if present, else the address itself while a copy is
 /// saved for next time.
+/// Is this an https link to one of Meta's media hosts? Only those are fetched and played in-app.
+pub fn meta_media_url(u: &str) -> bool {
+    let host = u.strip_prefix("https://").and_then(|r| r.split(['/', '\\', '?', '#']).next()).unwrap_or("");
+    host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        && !host.contains("..")
+        && [".fbcdn.net", ".fbsbx.com", ".facebook.com"].iter().any(|s| host.len() > s.len() && host.ends_with(s))
+}
+
+#[cfg(test)]
+#[test]
+fn meta_media_url_rejects_other_hosts() {
+    assert!(meta_media_url("https://video.xx.fbcdn.net/v/a.mp4?x=1"));
+    for bad in [
+        "http://video.xx.fbcdn.net/a.mp4",
+        "https://evil.example/a.fbcdn.net",
+        "https://x.fbcdn.net@evil.example/a.mp4",
+        "https://fbcdn.net.evil.example/a.mp4",
+        "https://evil.example\\.fbcdn.net/x",
+        "https://.fbcdn.net/x",
+        "https://x.fbcdn.net:444/x",
+        "file://host/share/a.html",
+    ] {
+        assert!(!meta_media_url(bad), "{bad}");
+    }
+}
+
 pub fn video_target(url: &str) -> String {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+    if !meta_media_url(url) {
         return url.to_string();
     }
     let generation = ACCOUNT_GENERATION.read().unwrap();

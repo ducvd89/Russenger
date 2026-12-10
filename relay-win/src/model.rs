@@ -190,6 +190,8 @@ impl Store {
     pub fn with_db(db: Option<Db>) -> Self {
         let mut st = Store::default();
         if let Some(db) = &db {
+            // known before the helper connects, so own messages are on the right from the first frame
+            st.self_id = db.get_setting("account").unwrap_or_default();
             st.pre_sync_max_ts = db.max_message_ts_by_thread();
             for mut t in db.load_threads() {
                 if t.has_group_type() && t.contact.is_some() {
@@ -1026,12 +1028,30 @@ impl Store {
                 // by id across all threads: the thread key can differ between normal and E2EE forms
                 let id = s(ev, "id");
                 let prefix = format!("{id}#");
+                let thread = self.db.as_ref().and_then(|db| db.message_thread(&id));
+                let placeholder = crate::i18n::tr!("Tin nhắn đã bị xóa", "Message deleted");
                 if let Some(db) = &self.db {
-                    db.delete_message(&id);
+                    db.delete_message(&id, placeholder);
                 }
                 self.media.retain(|k, _| k != &id && !k.starts_with(&prefix));
                 for list in self.messages.values_mut() {
-                    list.retain(|m| m.id != id && !m.id.starts_with(&prefix));
+                    list.retain(|m| !m.id.starts_with(&prefix));
+                    if let Some(m) = list.iter_mut().find(|m| m.id == id) {
+                        *m = Message { id: id.clone(), sender: std::mem::take(&mut m.sender), text: placeholder.into(), ts: m.ts, system: true, ..Default::default() };
+                    }
+                }
+                // the chat list preview follows: it must not keep the unsent text
+                let last = thread.as_ref().and_then(|th| self.db.as_ref()?.load_messages(th, 1).pop());
+                if let (Some(th), Some(last)) = (thread, last) {
+                    let snippet = self.preview_text(&th, &last.sender, &last.text);
+                    if let Some(t) = self.threads.get_mut(&th) {
+                        if !last.text.is_empty() {
+                            t.snippet = snippet;
+                            if let Some(db) = &self.db {
+                                db.save_thread(t);
+                            }
+                        }
+                    }
                 }
             }
             "typing" => {
@@ -1062,8 +1082,20 @@ impl Store {
         if ts <= 0.0 || ts + tolerance < t.last_activity {
             return;
         }
-        let group = t.is_group();
-        let snippet = if sender == self.self_id {
+        let snippet = self.preview_text(thread, sender, text);
+        if let Some(t) = self.threads.get_mut(thread) {
+            t.last_activity = t.last_activity.max(ts);
+            t.snippet = snippet;
+            if let Some(db) = &self.db {
+                db.save_thread(t);
+            }
+        }
+    }
+
+    /// The chat list line for a message: "Bạn: …" for own ones, "Name: …" in groups.
+    fn preview_text(&self, thread: &str, sender: &str, text: &str) -> String {
+        let group = self.threads.get(thread).is_some_and(|t| t.is_group());
+        if sender == self.self_id {
             format!("Bạn: {text}")
         } else if group {
             let who = self
@@ -1075,13 +1107,6 @@ impl Store {
             if who.is_empty() { text.to_string() } else { format!("{who}: {text}") }
         } else {
             text.to_string()
-        };
-        if let Some(t) = self.threads.get_mut(thread) {
-            t.last_activity = t.last_activity.max(ts);
-            t.snippet = snippet;
-            if let Some(db) = &self.db {
-                db.save_thread(t);
-            }
         }
     }
 
@@ -1407,10 +1432,15 @@ mod tests {
     fn multipart_delete_removes_all_gallery_parts() {
         let mut st = Store::with_db(Some(Db::open_memory().unwrap()));
         st.ensure_loaded("t1");
+        st.apply(&json!({"type": "thread", "id": "t1", "name": "T", "snippet": "old", "lastActivity": 1.0, "unread": false, "folder": "inbox"}));
         st.apply(&json!({"type": "message", "id": "gal", "thread": "t1", "sender": "100", "text": "📷 Photo", "ts": 6000.0}));
         st.apply(&json!({"type": "message", "id": "gal#1", "thread": "t1", "sender": "100", "text": "📷 Photo", "ts": 6000.001}));
         st.apply(&json!({"type": "delete", "id": "gal"}));
-        assert!(!st.messages["t1"].iter().any(|m| m.id.starts_with("gal")));
+        assert!(!st.messages["t1"].iter().any(|m| m.id.starts_with("gal#")));
+        let gone = st.messages["t1"].iter().find(|m| m.id == "gal").unwrap();
+        assert!(gone.system && gone.media_kind.is_none() && gone.text != "📷 Photo");
+        assert_eq!(st.threads["t1"].snippet, gone.text, "the preview shows the deleted line, not the unsent text");
+        assert_eq!(st.db.as_ref().unwrap().load_messages("t1", 1)[0].text, gone.text);
     }
 
     #[test]

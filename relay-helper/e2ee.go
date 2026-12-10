@@ -776,6 +776,7 @@ type e2eeMediaPart struct {
 	kind  string
 	label string
 	dl    func() ([]byte, string, error)
+	thumb *[]byte // filled by dl: the small JPEG preview sent along with a video
 }
 
 type e2eeLinkCard struct {
@@ -844,13 +845,15 @@ func extractConsumerContent(rawContent *waConsumerApplication.ConsumerApplicatio
 			out.text = "🎬 Video"
 		}
 		vidMsg := c.VideoMessage
+		thumb := new([]byte)
 		out.media = append(out.media, e2eeMediaPart{
-			kind: "video", label: "🎬 Video",
+			kind: "video", label: "🎬 Video", thumb: thumb,
 			dl: func() ([]byte, string, error) {
 				t, err := vidMsg.Decode()
 				if err != nil {
 					return nil, "", err
 				}
+				*thumb = t.GetIntegral().GetTransport().GetAncillary().GetThumbnail().GetJPEGThumbnail()
 				data, err := e2eeClient.DownloadFB(context.Background(), overrideTransportIntegral(t.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaVideo)
 				return data, "mp4", err
 			},
@@ -944,13 +947,15 @@ func extractConsumerContent(rawContent *waConsumerApplication.ConsumerApplicatio
 				out.text = "🎬 Video"
 			}
 			vidMsg := vo.VideoMessage
+			thumb := new([]byte)
 			out.media = append(out.media, e2eeMediaPart{
-				kind: "video", label: "🎬 Video",
+				kind: "video", label: "🎬 Video", thumb: thumb,
 				dl: func() ([]byte, string, error) {
 					t, err := vidMsg.Decode()
 					if err != nil {
 						return nil, "", err
 					}
+					*thumb = t.GetIntegral().GetTransport().GetAncillary().GetThumbnail().GetJPEGThumbnail()
 					data, err := e2eeClient.DownloadFB(context.Background(), overrideTransportIntegral(t.GetIntegral().GetTransport(), pathOverrides), whatsmeow.MediaVideo)
 					return data, "mp4", err
 				},
@@ -1286,7 +1291,7 @@ func emitExtractedE2EE(thread, baseID, sender string, tsMs int64, live bool, ext
 			})
 		}
 		if mp.dl != nil {
-			kind, dl, pid, th := mp.kind, mp.dl, partID, thread
+			kind, dl, pid, th, thumb := mp.kind, mp.dl, partID, thread, mp.thumb
 			go func() {
 				if sem != nil {
 					sem <- struct{}{}
@@ -1302,6 +1307,11 @@ func emitExtractedE2EE(thread, baseID, sender string, tsMs int64, live bool, ext
 				}
 				if p := saveMedia(pid, fileExt, data); p != "" {
 					emit(map[string]any{"type": "media", "id": pid, "thread": th, "kind": kind, "path": p})
+				}
+				if thumb != nil && len(*thumb) > 0 {
+					if p := saveMedia(pid+"_t", "jpg", *thumb); p != "" {
+						emit(map[string]any{"type": "media", "id": pid + "~t", "thread": th, "kind": "thumb", "path": p})
+					}
 				}
 			}()
 		}
@@ -1351,11 +1361,32 @@ func sniffImageExt(b []byte) string {
 	return "webp"
 }
 
+// safeExt keeps a sender-chosen extension to short ASCII letters and digits, so it can never
+// carry a path separator, an alternate data stream (":") or anything else Windows interprets.
+func safeExt(ext string) string {
+	ext = strings.ToLower(ext)
+	bad := func(r rune) bool { return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9') }
+	if ext == "" || len(ext) > 10 || strings.IndexFunc(ext, bad) >= 0 {
+		return "bin"
+	}
+	return ext
+}
+
 func saveMedia(id, ext string, data []byte) string {
 	mdir := filepath.Join(dataDir(), "media")
 	_ = os.MkdirAll(mdir, 0o700)
-	safe := strings.NewReplacer("/", "_", ":", "_", "$", "_", ".", "_", "#", "_").Replace(id)
-	p := filepath.Join(mdir, safe+"."+ext)
+	// the id comes from the sender: keep letters, digits, "_" and "-", cap the length, and
+	// prefix it so the name is never empty nor a Windows device name (NUL, CON, ...)
+	safe := "m_" + strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' {
+			return r
+		}
+		return '_'
+	}, id)
+	if len(safe) > 120 {
+		safe = safe[:120]
+	}
+	p := filepath.Join(mdir, safe+"."+safeExt(ext))
 	if err := os.WriteFile(p, data, 0o600); err != nil {
 		log.Warn().Err(err).Msg("save media failed")
 		return ""

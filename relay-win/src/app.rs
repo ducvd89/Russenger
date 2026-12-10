@@ -857,6 +857,13 @@ fn demo_store() -> Store {
         a.push(img_file);
         a.push(img_file2);
         a.push(card);
+    } else {
+        // a video with its preview picture
+        let mut video = m("a13", "100", "", 10_000.0);
+        video.media_kind = Some("video".into());
+        video.media_ref = img_file.media_ref.clone();
+        st.media.insert("a13~t".into(), ("thumb".into(), "https://www.gstatic.com/webp/gallery/1.jpg".into()));
+        a.push(video);
     }
     a[5].reactions = vec![("100".into(), "❤".into())];
     a[2].reactions = vec![("me".into(), "👍".into()), ("100".into(), "👍".into())];
@@ -4452,6 +4459,14 @@ impl App {
                                         ui.label(RichText::new(tr!("Không tải được ảnh", "Could not load image")).font(theme::body(ui, 12.5)).color(time_col));
                                     }
                                 }
+                            } else if let Some(thumb) = self.store.media.get(&format!("{}~t", m.id)).map(|(_, t)| t).filter(|t| m.media_kind.as_deref() == Some("video") && crate::cache::exists(t) && crate::cache::exists(r)) {
+                                let max_size = Vec2::new(280.0_f32.min(ui.available_width()), 320.0);
+                                let resp = ui.add(egui::Image::new(media_uri(thumb)).fit_to_original_size(4.0).max_size(max_size).corner_radius(CornerRadius::same(10)).sense(Sense::click()));
+                                let c = resp.rect.center();
+                                ui.painter().circle_filled(c, 22.0, Color32::from_black_alpha(150));
+                                let tri = vec![c + Vec2::new(-7.0, -10.0), c + Vec2::new(11.0, 0.0), c + Vec2::new(-7.0, 10.0)];
+                                ui.painter().add(egui::Shape::convex_polygon(tri, Color32::WHITE, egui::Stroke::NONE));
+                                hits.push((resp.rect, Hit::Play(r.clone())));
                             } else if let Some(kind) = &m.media_kind {
                                 let label = match kind.as_str() {
                                     "video" => tr!("▶ Phát video", "▶ Play video"),

@@ -41,8 +41,18 @@ fn main() {
 
     let _ = std::fs::create_dir_all(data_dir());
     let mut ctx = wry::WebContext::new(Some(data_dir()));
-    let _webview = WebViewBuilder::with_web_context(&mut ctx)
-        .with_url(&url)
+    let builder = WebViewBuilder::with_web_context(&mut ctx);
+    // Meta serves its media as attachments: navigating to the link would download the file,
+    // so a remote link plays inside a page of ours instead
+    let builder = if url.starts_with("http") {
+        let src = url.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+        builder.with_html(format!(
+            "<!doctype html><body style=\"margin:0;overflow:hidden;background:#000\"><video src=\"{src}\" controls autoplay style=\"width:100vw;height:100vh\"></video>"
+        ))
+    } else {
+        builder.with_url(&url)
+    };
+    let _webview = builder
         // direct media URLs open in WebView2's built-in player; start it right away
         .with_initialization_script("document.addEventListener('DOMContentLoaded',function(){var v=document.querySelector('video,audio');if(v){v.play().catch(function(){});}});")
         .build(&window)
