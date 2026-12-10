@@ -190,6 +190,8 @@ impl Store {
     pub fn with_db(db: Option<Db>) -> Self {
         let mut st = Store::default();
         if let Some(db) = &db {
+            // known before the helper connects, so own messages are on the right from the first frame
+            st.self_id = db.get_setting("account").unwrap_or_default();
             st.pre_sync_max_ts = db.max_message_ts_by_thread();
             for mut t in db.load_threads() {
                 if t.has_group_type() && t.contact.is_some() {
