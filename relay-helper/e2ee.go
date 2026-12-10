@@ -1351,11 +1351,32 @@ func sniffImageExt(b []byte) string {
 	return "webp"
 }
 
+// safeExt keeps a sender-chosen extension to short ASCII letters and digits, so it can never
+// carry a path separator, an alternate data stream (":") or anything else Windows interprets.
+func safeExt(ext string) string {
+	ext = strings.ToLower(ext)
+	bad := func(r rune) bool { return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9') }
+	if ext == "" || len(ext) > 10 || strings.IndexFunc(ext, bad) >= 0 {
+		return "bin"
+	}
+	return ext
+}
+
 func saveMedia(id, ext string, data []byte) string {
 	mdir := filepath.Join(dataDir(), "media")
 	_ = os.MkdirAll(mdir, 0o700)
-	safe := strings.NewReplacer("/", "_", ":", "_", "$", "_", ".", "_", "#", "_").Replace(id)
-	p := filepath.Join(mdir, safe+"."+ext)
+	// the id comes from the sender: keep letters, digits, "_" and "-", cap the length, and
+	// prefix it so the name is never empty nor a Windows device name (NUL, CON, ...)
+	safe := "m_" + strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' {
+			return r
+		}
+		return '_'
+	}, id)
+	if len(safe) > 120 {
+		safe = safe[:120]
+	}
+	p := filepath.Join(mdir, safe+"."+safeExt(ext))
 	if err := os.WriteFile(p, data, 0o600); err != nil {
 		log.Warn().Err(err).Msg("save media failed")
 		return ""
