@@ -202,9 +202,17 @@ impl Db {
     pub fn edit_message(&self, id: &str, text: &str) {
         let _ = self.conn.execute("UPDATE messages SET text=?2 WHERE id=?1", params![id, text]);
     }
-    pub fn delete_message(&self, id: &str) {
+    pub fn message_thread(&self, id: &str) -> Option<String> {
+        self.conn.query_row("SELECT thread FROM messages WHERE id=?1", params![id], |r| r.get(0)).ok()
+    }
+    /// An unsent message stays as a "deleted" line; its extra gallery parts, media and reactions go.
+    pub fn delete_message(&self, id: &str, placeholder: &str) {
         let prefix = format!("{id}#%");
-        let _ = self.conn.execute("DELETE FROM messages WHERE id=?1 OR id LIKE ?2", params![id, prefix]);
+        let _ = self.conn.execute(
+            "UPDATE messages SET text=?2, system=1, media_kind=NULL, media_ref=NULL, reply_text=NULL, reply_id=NULL, reply_ts=NULL WHERE id=?1",
+            params![id, placeholder],
+        );
+        let _ = self.conn.execute("DELETE FROM messages WHERE id LIKE ?1", params![prefix]);
         let _ = self.conn.execute("DELETE FROM media WHERE id=?1 OR id LIKE ?2", params![id, prefix]);
         let _ = self.conn.execute("DELETE FROM reactions WHERE msg=?1 OR msg LIKE ?2", params![id, prefix]);
     }
