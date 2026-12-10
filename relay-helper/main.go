@@ -1247,7 +1247,7 @@ func processTable(tbl *table.LSTable, live bool) {
 
 	mediaCount := map[string]int{}
 	seenAttachFbid := map[string]bool{}
-	emitAttachmentPart := func(msgID, fbid string, threadKey int64, kind, url, label string) {
+	emitAttachmentPart := func(msgID, fbid string, threadKey int64, kind, url, label, thumb string) {
 		if msgID == "" {
 			return
 		}
@@ -1269,6 +1269,9 @@ func processTable(tbl *table.LSTable, live bool) {
 		thID := emitThreadID(threadKey)
 		if kind != "" && url != "" {
 			emit(map[string]any{"type": "media", "id": partID, "thread": thID, "kind": kind, "url": url})
+			if kind == "video" && thumb != "" {
+				emit(map[string]any{"type": "media", "id": partID + "~t", "thread": thID, "kind": "thumb", "url": thumb})
+			}
 			if idx > 0 {
 				if meta, ok := getMsgMeta(msgID); ok {
 					emit(map[string]any{
@@ -1296,7 +1299,7 @@ func processTable(tbl *table.LSTable, live bool) {
 		if a.Filename != "" && kind == "file" {
 			label = "📎 " + a.Filename
 		}
-		emitAttachmentPart(a.MessageId, a.AttachmentFbid, a.ThreadKey, kind, url, label)
+		emitAttachmentPart(a.MessageId, a.AttachmentFbid, a.ThreadKey, kind, url, label, preview)
 	}
 	for _, a := range tbl.LSInsertAttachment {
 		url := a.PreviewUrl
@@ -1320,7 +1323,7 @@ func processTable(tbl *table.LSTable, live bool) {
 		if a.Filename != "" && kind == "file" {
 			label = "📎 " + a.Filename
 		}
-		emitAttachmentPart(a.MessageId, a.AttachmentFbid, a.ThreadKey, kind, url, label)
+		emitAttachmentPart(a.MessageId, a.AttachmentFbid, a.ThreadKey, kind, url, label, a.PreviewUrl)
 	}
 
 	// A link card's URL lives in its CTA ("open" button) row, often wrapped in facebook's l.php redirect.
